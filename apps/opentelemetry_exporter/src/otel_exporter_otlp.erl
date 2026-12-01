@@ -266,11 +266,12 @@ user_agent() ->
     {ok, ExporterVsn} = application:get_key(opentelemetry_exporter, vsn),
     lists:flatten(io_lib:format("OTel-OTLP-Exporter-erlang/~s", [ExporterVsn])).
 
--spec endpoints(endpoint() | [endpoint()], list() | undefined) -> [endpoint_map()].
+-spec endpoints_with_timeout(opts(), list() | undefined) -> [endpoint_map()].
 endpoints_with_timeout(Opts, SSLOptions) ->
     Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT_MS),
     [Endpoint#{timeout => Timeout} || Endpoint <- endpoints(maps:get(endpoints, Opts), SSLOptions)].
 
+-spec endpoints(endpoint() | [endpoint()], list() | undefined) -> [endpoint_map()].
 endpoints(List, DefaultSSLOpts) when is_list(List) ->
     Endpoints = case io_lib:printable_list(List) of
                     true ->

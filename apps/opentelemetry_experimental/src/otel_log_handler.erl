@@ -139,12 +139,17 @@ force_flush(HandlerId, Timeout) ->
       NewConfig :: config(),
       Config :: config(),
       Reason :: term().
-changing_config(_SetOrUpdate, #{regname := RegName, pid := Pid, queue_counts := QueueCounts}, NewConfig) ->
-    Config = NewConfig#{regname => RegName,
-                        pid => Pid,
-                        queue_counts => QueueCounts},
-    gen_statem:cast(Pid, {changing_config, Config}),
-    {ok, Config}.
+changing_config(_SetOrUpdate, OldConfig=#{regname := RegName, pid := Pid, queue_counts := QueueCounts}, NewConfig) ->
+    case maps:get(exporter, NewConfig, undefined) =:= maps:get(exporter, OldConfig, undefined) of
+        true ->
+            Config = NewConfig#{regname => RegName,
+                                pid => Pid,
+                                queue_counts => QueueCounts},
+            gen_statem:cast(Pid, {changing_config, Config}),
+            {ok, Config};
+        false ->
+            {error, {cannot_change, exporter}}
+    end.
 
 %%%-----------------------------------------------------------------
 %%% Handler being removed
@@ -169,6 +174,8 @@ removing_handler(#{regname := RegName, pid := Pid, queue_counts := QueueCounts})
       LogEvent :: logger:log_event(),
       Config :: config().
 log(#{meta := #{domain := [?MODULE]}}, _Config) ->
+    ok;
+log(_LogEvent, #{pid := Pid}) when Pid =:= self() ->
     ok;
 log(LogEvent=#{meta := Metadata}, Config=#{pid := Pid, queue_counts := QueueCounts}) ->
     case atomics:get(QueueCounts, ?LIFECYCLE) of
@@ -227,7 +234,7 @@ init([_RegName, Config=#{queue_counts := QueueCounts}]) ->
 
     ScheduledDelay = maps:get(scheduled_delay_ms, Config, ?DEFAULT_SCHEDULED_DELAY_MS),
 
-    ExporterConfig = maps:get(exporter, Config, {otel_exporter_logs_otlp, #{protocol => grpc}}),
+    ExporterConfig = maps:get(exporter, Config, {opentelemetry_exporter, #{protocol => grpc}}),
 
     {ok, running, #data{exporter=undefined,
                         exporter_config=ExporterConfig,
@@ -248,7 +255,9 @@ handle_event(internal, init_exporter, _State, Data) ->
 handle_event({timeout, export_logs}, export_logs, _State, Data=#data{scheduled_delay_ms=SendInterval}) ->
     {keep_state, export_batch(Data), [{{timeout, export_logs}, SendInterval, export_logs}]};
 handle_event(cast, {changing_config, NewConfig}, _State, Data) ->
-    {keep_state, Data#data{config=NewConfig}};
+    ScheduledDelay = maps:get(scheduled_delay_ms, NewConfig, ?DEFAULT_SCHEDULED_DELAY_MS),
+    {keep_state, Data#data{config=NewConfig, scheduled_delay_ms=ScheduledDelay},
+     [{{timeout, export_logs}, ScheduledDelay, export_logs}]};
 handle_event({call, From}, force_flush, _State, Data) ->
     {keep_state, export_batch(Data), [{reply, From, ok}]};
 handle_event({call, _From}, _Msg, _State, _Data) ->

@@ -36,7 +36,11 @@ all() ->
      logger_config_calls_do_not_wait_for_an_export,
      removing_the_handler_does_not_wait_for_its_exports,
      a_stopping_handler_process_does_not_block_logger_config_calls,
-     a_caller_holding_a_removed_handlers_config_never_reaches_its_successor].
+     a_caller_holding_a_removed_handlers_config_never_reaches_its_successor,
+     logs_from_the_handler_process_are_not_exported,
+     the_export_interval_can_be_changed,
+     the_exporter_cannot_be_changed,
+     removing_an_http_handler_stops_its_httpc_profile].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -539,6 +543,77 @@ a_caller_holding_a_removed_handlers_config_never_reaches_its_successor(_Config) 
         _ = logger:remove_handler(HandlerId)
     end.
 
+%% The exporter runs in the handler process, and what it logs, such as a failed export, must not
+%% be queued again or a single failure keeps the handler exporting forever.
+logs_from_the_handler_process_are_not_exported(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => info,
+                                  exporter => {?MODULE, {logging, self()}},
+                                  scheduled_delay_ms => 10}),
+    try
+        emit(info, <<"app">>),
+        receive
+            {logs, Logs} -> ?assertEqual([<<"app">>], bodies(Logs))
+        after
+            5000 -> ct:fail(no_export)
+        end,
+        receive
+            {logs, More} -> ct:fail({exported_its_own_log, bodies(More)})
+        after
+            500 -> ok
+        end
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+the_export_interval_can_be_changed(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => info,
+                                  exporter => {?MODULE, {logs, self()}},
+                                  scheduled_delay_ms => 60000}),
+    try
+        ok = logger:update_handler_config(HandlerId, scheduled_delay_ms, 10),
+        emit(info, <<"soon">>),
+        receive
+            {logs, Logs} -> ?assertEqual([<<"soon">>], bodies(Logs))
+        after
+            5000 -> ct:fail(still_on_the_old_interval)
+        end
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+the_exporter_cannot_be_changed(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => info, exporter => {?MODULE, {logs, self()}}}),
+    try
+        ?assertEqual({error, {cannot_change, exporter}},
+                     logger:update_handler_config(HandlerId, exporter, {?MODULE, {counts, self()}})),
+        ?assertMatch({ok, #{exporter := {?MODULE, {logs, _}}}}, logger:get_handler_config(HandlerId))
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+removing_an_http_handler_stops_its_httpc_profile(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    HttpcProfiles = fun() -> [P || {httpc, P} <- inets:services()] end,
+    Before = HttpcProfiles(),
+    ok = add_handler(HandlerId, #{level => info,
+                                  exporter => {otel_exporter_logs_otlp,
+                                               #{protocol => http_protobuf,
+                                                 endpoints => ["http://localhost:4318"]}}}),
+    Pid = handler_pid(HandlerId),
+    ok = otel_log_handler:force_flush(HandlerId),
+    ?assertEqual(1, length(HttpcProfiles() -- Before)),
+    Ref = monitor(process, Pid),
+    ok = logger:remove_handler(HandlerId),
+    receive {'DOWN', Ref, process, Pid, _} -> ok after 5000 -> ct:fail(handler_still_running) end,
+    ?assertEqual([], HttpcProfiles() -- Before).
+
+bodies(Logs) ->
+    {Batch, _HandlerConfig} = Logs,
+    lists:sort([body(Msg) || Events <- maps:values(Batch), #{msg := Msg} <- Events]).
+
 %% --- helpers ---
 
 handler_pid(HandlerId) ->
@@ -629,6 +704,10 @@ export(Logs, _Resource, {Kind, Pid}) when Kind =:= replies ; Kind =:= crashing_s
     receive
         {export_result, Result} -> Result
     end;
+export(Logs, _Resource, {logging, Pid}) ->
+    emit(warning, <<"from the exporter">>),
+    Pid ! {logs, Logs},
+    ok;
 export(_Logs, _Resource, {shutdowns, _Pid}) ->
     ok;
 export(Logs, _Resource, Pid) ->
