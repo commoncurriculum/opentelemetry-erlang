@@ -109,9 +109,9 @@ force_flush(HandlerId) ->
       Reason :: term().
 force_flush(HandlerId, Timeout) ->
     case logger:get_handler_config(HandlerId) of
-        {ok, #{module := ?MODULE, regname := RegName}} ->
+        {ok, #{module := ?MODULE}} ->
             try
-                gen_statem:call(RegName, force_flush, Timeout)
+                gen_statem:call(?name_to_reg_name(?MODULE, HandlerId), force_flush, Timeout)
             catch
                 exit:Reason ->
                     {error, Reason}
