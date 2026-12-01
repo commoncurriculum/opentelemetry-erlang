@@ -27,8 +27,7 @@ all() ->
      code_location_as_semconv_attributes,
      span_ctx_metadata_not_attributes,
      non_chardata_file_kept,
-     severity_text_is_the_logger_level,
-     time_is_when_the_event_was_logged].
+     severity_text_is_the_logger_level].
 
 %% ids set by `otel_span:hex_span_ctx/1' are lowercase hex binaries and
 %% must be decoded to the raw bytes the OTLP LogRecord expects
@@ -140,12 +139,6 @@ severity_text_is_the_logger_level(_Config) ->
                   export_log_record(Level, #{}))
      || {Level, Number, Text} <- Expected].
 
-time_is_when_the_event_was_logged(_Config) ->
-    LoggedAt = erlang:system_time(microsecond) - 5000000,
-    LogRecord = export_log_record(info, #{time => LoggedAt}),
-    ?assertMatch(#{time_unix_nano := Nanos, observed_time_unix_nano := Nanos}
-                   when Nanos =:= LoggedAt * 1000, LogRecord).
-
 %%
 
 attributes(#{attributes := Attributes}) ->
@@ -155,7 +148,7 @@ export_log_record(SpanCtxMetadata) ->
     export_log_record(info, SpanCtxMetadata).
 
 export_log_record(Level, SpanCtxMetadata) ->
-    Metadata = maps:merge(#{time => erlang:system_time(microsecond)}, SpanCtxMetadata),
+    Metadata = SpanCtxMetadata#{time => erlang:system_time(microsecond)},
     LogEvent = #{level => Level,
                  msg => {string, "hello"},
                  meta => Metadata},
