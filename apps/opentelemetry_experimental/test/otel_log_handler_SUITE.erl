@@ -14,6 +14,7 @@
 -eqwalizer({nowarn_function, a_removed_handler_can_be_added_again/1}).
 -eqwalizer({nowarn_function, removing_the_handler_shuts_the_exporter_down/1}).
 -eqwalizer({nowarn_function, logs_wait_for_the_exporter_to_start/1}).
+-eqwalizer({nowarn_function, logs_left_unsent_at_removal_are_reported/1}).
 
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("common_test/include/ct.hrl").
@@ -30,7 +31,8 @@ all() ->
      removing_the_handler_exports_the_batch,
      a_removed_handler_can_be_added_again,
      removing_the_handler_shuts_the_exporter_down,
-     logs_wait_for_the_exporter_to_start].
+     logs_wait_for_the_exporter_to_start,
+     logs_left_unsent_at_removal_are_reported].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -266,6 +268,32 @@ logs_wait_for_the_exporter_to_start(_Config) ->
     after
         _ = logger:remove_handler(HandlerId)
     end.
+
+logs_left_unsent_at_removal_are_reported(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => info,
+                              exporter => {?MODULE, {replies, self()}},
+                              scheduled_delay_ms => 60000}),
+    ok = logger:add_handler(warnings, ?MODULE, #{level => warning, config => #{test_pid => self()}}),
+    try
+        logger:log(info, <<"never sent">>),
+        Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
+        ?assertEqual([<<"never sent">>], export_replying(failed_retryable)),
+        receive
+            {logged, Msg} ->
+                ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, body(Msg))
+        after
+            5000 -> ct:fail(unsent_logs_not_reported)
+        end,
+        unlink(Remover)
+    after
+        _ = logger:remove_handler(warnings)
+    end.
+
+%% --- logger handler that forwards warnings to the test process ---
+log(#{msg := Msg}, #{config := #{test_pid := Pid}}) ->
+    Pid ! {logged, Msg}.
 
 start_replying(Result) ->
     receive

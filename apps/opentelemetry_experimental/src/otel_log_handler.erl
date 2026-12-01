@@ -219,7 +219,8 @@ handle_event(_, _, _, _) ->
     keep_state_and_data.
 
 terminate(_Reason, _State, Data) ->
-    #data{exporter=Exporter} = export_batch(Data),
+    Unsent=#data{exporter=Exporter, queued=Queued} = export_batch(Data),
+    _ = report_dropped(Unsent#data{dropped=Queued}),
     _ = otel_exporter:shutdown(Exporter),
     ok.
 
