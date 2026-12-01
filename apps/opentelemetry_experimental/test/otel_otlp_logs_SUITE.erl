@@ -18,7 +18,7 @@ all() ->
      charlist_ids,
      raw_binary_ids,
      ids_without_trace_flags,
-     non_hex_ids_dropped,
+     non_hex_ids_kept_as_attributes,
      wrong_size_ids_dropped,
      partially_invalid_ids_dropped,
      no_span_ctx_metadata,
@@ -26,7 +26,7 @@ all() ->
      non_hex_trace_flags_default_to_zero,
      code_location_as_semconv_attributes,
      span_ctx_metadata_not_attributes,
-     non_chardata_file_dropped,
+     non_chardata_file_kept,
      severity_text_is_the_logger_level].
 
 %% ids set by `otel_span:hex_span_ctx/1' are lowercase hex binaries and
@@ -72,13 +72,17 @@ ids_without_trace_flags(_Config) ->
                    span_id := ?SPAN_ID,
                    flags := 0}, LogRecord).
 
-%% ids that can't be decoded must be dropped, along with the trace
-%% flags, instead of being exported as garbage
-non_hex_ids_dropped(_Config) ->
+%% ids that can't be decoded are not correlation fields, but they stay
+%% on the record as attributes
+non_hex_ids_kept_as_attributes(_Config) ->
     LogRecord = export_log_record(#{otel_trace_id => binary:copy(<<"zz">>, 16),
                                     otel_span_id => binary:copy(<<"zz">>, 8),
                                     otel_trace_flags => <<"01">>}),
-    assert_no_span_ctx(LogRecord).
+    assert_no_span_ctx(LogRecord),
+    ?assertEqual(#{<<"otel_trace_id">> => {string_value, binary:copy(<<"zz">>, 16)},
+                   <<"otel_span_id">> => {string_value, binary:copy(<<"zz">>, 8)},
+                   <<"otel_trace_flags">> => {string_value, <<"01">>}},
+                 attributes(LogRecord)).
 
 wrong_size_ids_dropped(_Config) ->
     %% odd number of hex digits
@@ -117,9 +121,10 @@ span_ctx_metadata_not_attributes(_Config) ->
                                     otel_trace_flags => <<"01">>}),
     ?assertEqual(#{}, attributes(LogRecord)).
 
-non_chardata_file_dropped(_Config) ->
+non_chardata_file_kept(_Config) ->
     LogRecord = export_log_record(#{file => [an_atom]}),
-    ?assertEqual(#{}, attributes(LogRecord)).
+    ?assertMatch(#{<<"file">> := _}, attributes(LogRecord)),
+    ?assertNot(maps:is_key(<<"code.file.path">>, attributes(LogRecord))).
 
 severity_text_is_the_logger_level(_Config) ->
     Expected = [{emergency, 'SEVERITY_NUMBER_FATAL', <<"emergency">>},

@@ -81,32 +81,14 @@ log_record(#{level := Level,
                 M ->
                     M
             end,
-    Attributes = code_attributes(Metadata,
-                                 maps:without([gl, time, report_cb, mfa, file, line,
-                                               otel_trace_id, otel_span_id, otel_trace_flags],
-                                              Metadata)),
+    {LogRecord, Metadata1} = correlation_fields(Metadata),
+    Attributes = maps:fold(fun code_attribute/3, #{},
+                           maps:without([gl, time, report_cb], Metadata1)),
     Attributes1 = maps:fold(fun(K, V, Acc) ->
                                     [#{key => otel_otlp_common:to_binary(K),
                                        value => otel_otlp_common:to_any_value(V)} | Acc]
                             end, [], Attributes),
     DroppedAttributesCount = maps:size(Attributes) - length(Attributes1),
-
-    %% Note: otel_trace_id and otel_span_id from hex_span_ctx are now binaries, not charlists.
-    %% They are hex encoded, but the OTLP trace_id and span_id fields are the
-    %% raw 16/8 bytes, so they must be decoded before being put in the
-    %% LogRecord. If either id can't be decoded then the correlation fields
-    %% are omitted entirely rather than exporting garbage ids.
-    LogRecord = case Metadata of
-        #{otel_trace_id := MetaTraceId,
-          otel_span_id := MetaSpanId} ->
-            correlation_fields(MetaTraceId, MetaSpanId,
-                               maps:get(otel_trace_flags, Metadata, undefined));
-        _ ->
-            #{}
-    end,
-
-
-
     LogRecord#{time_unix_nano          => opentelemetry:timestamp_to_nano(Time),
                observed_time_unix_nano => erlang:convert_time_unit(ObservedTime, microsecond, nanosecond),
                severity_number         => SeverityNumber,
@@ -117,45 +99,47 @@ log_record(#{level := Level,
                flags                   => maps:get(flags, LogRecord, 0)
               }.
 
-code_attributes(Metadata, Attributes) ->
-    lists:foldl(fun(Key, Acc) -> code_attribute(Key, Metadata, Acc) end,
-                Attributes, [mfa, file, line]).
-
-code_attribute(mfa, #{mfa := {Module, Function, Arity}}, Acc)
+%% Metadata that doesn't fit its semantic convention stays under its own key.
+code_attribute(mfa, {Module, Function, Arity}, Acc)
   when is_atom(Module), is_atom(Function), is_integer(Arity) ->
     Acc#{'code.function.name' =>
              unicode:characters_to_binary(io_lib:format("~ts:~ts/~b", [Module, Function, Arity]))};
-code_attribute(file, #{file := File}, Acc) ->
+code_attribute(file, File, Acc) ->
     try unicode:characters_to_binary(File) of
         Path when is_binary(Path) ->
             Acc#{'code.file.path' => Path};
         _ ->
-            Acc
+            Acc#{file => File}
     catch
         _:_ ->
-            Acc
+            Acc#{file => File}
     end;
-code_attribute(line, #{line := Line}, Acc) when is_integer(Line) ->
+code_attribute(line, Line, Acc) when is_integer(Line) ->
     Acc#{'code.line.number' => Line};
-code_attribute(_, _, Acc) ->
-    Acc.
+code_attribute(Key, Value, Acc) ->
+    Acc#{Key => Value}.
 
 %% Decode a trace or span id from logger metadata into the raw bytes the
 %% OTLP LogRecord expects. The metadata value is a lowercase hex encoded
 %% binary when set by `otel_span:hex_span_ctx/1' (a hex encoded charlist
 %% in older versions of the API) but raw ids are also accepted in case
 %% the user set the metadata themselves.
-%% Decode both correlation ids together: either both are valid and the
-%% correlation fields are returned, or all correlation fields are omitted.
-correlation_fields(MetaTraceId, MetaSpanId, TraceFlagsHex) ->
+%% Decode both correlation ids together: either both are valid and they
+%% move from the metadata into the correlation fields, or the metadata
+%% keeps them, to be exported as attributes.
+correlation_fields(Metadata=#{otel_trace_id := MetaTraceId,
+                              otel_span_id := MetaSpanId}) ->
     case {decode_id(MetaTraceId, 16), decode_id(MetaSpanId, 8)} of
         {{ok, TraceId}, {ok, SpanId}} ->
-            #{trace_id => TraceId,
-              span_id => SpanId,
-              flags => decode_trace_flags(TraceFlagsHex)};
+            {#{trace_id => TraceId,
+               span_id => SpanId,
+               flags => decode_trace_flags(maps:get(otel_trace_flags, Metadata, undefined))},
+             maps:without([otel_trace_id, otel_span_id, otel_trace_flags], Metadata)};
         _ ->
-            #{}
-    end.
+            {#{}, Metadata}
+    end;
+correlation_fields(Metadata) ->
+    {#{}, Metadata}.
 
 %% Absent or malformed flags (wrong size, non-binary, non-hex digits)
 %% are 0 rather than raising from binary_to_integer/2.
