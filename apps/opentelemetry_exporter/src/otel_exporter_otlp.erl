@@ -19,14 +19,14 @@
 -module(otel_exporter_otlp).
 
 -export([init/1,
-         export_http/6,
-         export_grpc/5,
+         export_http/7,
+         export_grpc/6,
          endpoints/2,
-         merge_with_environment/8]).
+         merge_with_environment/9]).
 
 -include_lib("kernel/include/logger.hrl").
 
--define(EXPORT_TIMEOUT_MS, 10000).
+-define(DEFAULT_TIMEOUT_MS, 10000).
 
 -define(DEFAULT_HTTP_PORT, 4318).
 -define(DEFAULT_HTTP_ENDPOINTS, [#{host => "localhost",
@@ -74,7 +74,8 @@
                   compression => compression() | undefined,
                   ssl_options => list(),
                   channel_opts => map(),
-                  httpc_options => [httpc_option()]}.
+                  httpc_options => [httpc_option()],
+                  timeout => timeout()}.
 
 -export_type([opts/0,
               headers/0,
@@ -90,7 +91,8 @@
                    headers := headers(),
                    compression := compression() | undefined,
                    grpc_metadata := map() | undefined,
-                   endpoints := [endpoint_map()]}.
+                   endpoints := [endpoint_map()],
+                   timeout := timeout()}.
 
 %% @doc Initialize the exporter based on the provided configuration.
 -spec init(opts()) -> {ok, state()}.
@@ -102,7 +104,8 @@ init(Opts) ->
               headers => [],
               compression => undefined,
               grpc_metadata => undefined,
-              endpoints => []},
+              endpoints => [],
+              timeout => maps:get(timeout, Opts, ?DEFAULT_TIMEOUT_MS)},
 
     SSLOptions = maps:get(ssl_options, Opts, undefined),
     Headers = headers(maps:get(headers, Opts, [])),
@@ -182,7 +185,7 @@ start_httpc(Opts) ->
     HttpcProfile.
 
 %% @doc Export OTLP protocol telemery data to the configured endpoints.
-export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->
+export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile, Timeout) ->
     {NewHeaders, NewBody} =
         case Compression of
             gzip -> {[{"content-encoding", "gzip"} | Headers], zlib:gzip(Body)};
@@ -190,7 +193,7 @@ export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->
         end,
 
     case httpc:request(post, {Address, NewHeaders, "application/x-protobuf", NewBody},
-                       [{ssl, SSLOptions}, {timeout, ?EXPORT_TIMEOUT_MS}], [], HttpcProfile) of
+                       [{ssl, SSLOptions}, {timeout, Timeout}], [], HttpcProfile) of
         {ok, {{_, Code, _}, _, _}} when Code >= 200 andalso Code =< 202 ->
             ok;
         {ok, {{_, Code, _}, _, Message}} ->
@@ -202,9 +205,9 @@ export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->
             error
     end.
 
-export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel) ->
+export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel, Timeout) ->
     GrpcCtx1 = grpcbox_metadata:append_to_outgoing_ctx(
-                 ctx:with_deadline_after(GrpcCtx, ?EXPORT_TIMEOUT_MS, millisecond),
+                 ctx:with_deadline_after(GrpcCtx, Timeout, millisecond),
                  Metadata),
     case GrpcServiceModule:export(GrpcCtx1, Request, #{channel => Channel}) of
         {ok, _Response, _ResponseMetadata} ->
@@ -372,7 +375,7 @@ to_existing_atom(Scheme) when is_binary(Scheme) ->
 to_existing_atom(_) ->
     erlang:error(bad_exporter_scheme).
 
-merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, SignalHeadersConfigKey, SignalProtocolConfigKey, SignalCompressionConfigKey, DefaultPath) ->
+merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, SignalHeadersConfigKey, SignalProtocolConfigKey, SignalCompressionConfigKey, SignalTimeoutConfigKey, DefaultPath) ->
     Config = #{otlp_endpoint => undefined,
                SignalEndpointConfigKey => undefined,
                otlp_headers => undefined,
@@ -381,6 +384,8 @@ merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, Sig
                SignalProtocolConfigKey => undefined,
                otlp_compression => undefined,
                SignalCompressionConfigKey => undefined,
+               otlp_timeout => undefined,
+               SignalTimeoutConfigKey => undefined,
                ssl_options => undefined},
 
     AppOpts = otel_configuration:merge_list_with_environment(ConfigMapping, AppEnv, Config),
@@ -414,7 +419,10 @@ merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, Sig
             Opts7 = update_opts(otlp_compression, compression, undefined, AppOpts, Opts6),
             Opts8 = update_opts(SignalCompressionConfigKey, compression, undefined, AppOpts, Opts7),
 
-            update_opts(ssl_options, ssl_options, undefined, AppOpts, Opts8)
+            Opts9 = update_opts(otlp_timeout, timeout, ?DEFAULT_TIMEOUT_MS, AppOpts, Opts8),
+            Opts10 = update_opts(SignalTimeoutConfigKey, timeout, ?DEFAULT_TIMEOUT_MS, AppOpts, Opts9),
+
+            update_opts(ssl_options, ssl_options, undefined, AppOpts, Opts10)
     end.
 
 default_endpoints_for_protocol(Opts) ->

@@ -175,7 +175,8 @@ configuration(_Config) ->
                        headers => [{"key1", "value1"}],
                        compression => undefined,
                        protocol => http_protobuf,
-                       ssl_options => undefined},
+                       ssl_options => undefined,
+                       timeout => 10000},
                      otel_exporter_traces_otlp:merge_with_environment(#{endpoints => []})),
 
         os:putenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4343/internal"),
@@ -186,7 +187,8 @@ configuration(_Config) ->
                        headers => [{"key1", "value1"}],
                        compression => undefined,
                        protocol => http_protobuf,
-                       ssl_options => undefined},
+                       ssl_options => undefined,
+                       timeout => 10000},
                      otel_exporter_traces_otlp:merge_with_environment(#{endpoints => []})),
 
         %% test all supported protocols
@@ -222,12 +224,24 @@ configuration(_Config) ->
                        headers => [{"key2", "value2"}],
                        compression => undefined,
                        protocol => http_protobuf,
-                       ssl_options => undefined},
+                       ssl_options => undefined,
+                       timeout => 10000},
                      otel_exporter_traces_otlp:merge_with_environment(#{endpoints => []})),
 
         os:putenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
         ?assertMatch(#{protocol := grpc},
                      otel_exporter_traces_otlp:merge_with_environment(#{})),
+
+        ?assertMatch(#{timeout := 2500},
+                     otel_exporter_traces_otlp:merge_with_environment(#{timeout => 2500})),
+        os:putenv("OTEL_EXPORTER_OTLP_TIMEOUT", "3000"),
+        ?assertMatch(#{timeout := 3000},
+                     otel_exporter_traces_otlp:merge_with_environment(#{})),
+        os:putenv("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "4000"),
+        ?assertMatch(#{timeout := 4000},
+                     otel_exporter_traces_otlp:merge_with_environment(#{})),
+        os:unsetenv("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"),
+        os:unsetenv("OTEL_EXPORTER_OTLP_TIMEOUT"),
 
         ok
     after
@@ -448,8 +462,6 @@ to_attributes(_Config) ->
                                       #{value := {string_value,<<"there">>}}]}}},
                     key := <<"world">>}], lists:sort(Converted)).
 
-%% A collector that accepts the request and never answers fails the export
-%% after the OTLP specification's default export timeout of 10 seconds.
 http_export_times_out(_Config) ->
     {ok, _} = application:ensure_all_started(inets),
     {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}]),
@@ -460,9 +472,9 @@ http_export_times_out(_Config) ->
                         end),
     Started = erlang:monotonic_time(millisecond),
     ?assertEqual(error, otel_exporter_otlp:export_http("http://localhost:" ++ integer_to_list(Port) ++ "/v1/traces",
-                                                       [], <<>>, undefined, [], default)),
+                                                       [], <<>>, undefined, [], default, 500)),
     Elapsed = erlang:monotonic_time(millisecond) - Started,
-    ?assert(Elapsed >= 10000 andalso Elapsed < 12000),
+    ?assert(Elapsed >= 500 andalso Elapsed < 2000),
     Silent ! stop,
     gen_tcp:close(Listen).
 

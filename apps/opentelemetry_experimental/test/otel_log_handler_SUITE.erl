@@ -3,22 +3,10 @@
 -compile(export_all).
 
 %% Logger permits handler-specific config keys not represented in its closed type.
--eqwalizer({nowarn_function, exports_logs_after_idle_interval/1}).
--eqwalizer({nowarn_function, force_flush_exports_buffered_logs/1}).
--eqwalizer({nowarn_function, force_flush_with_empty_batch/1}).
--eqwalizer({nowarn_function, logged_and_observed_time/1}).
--eqwalizer({nowarn_function, caller_observed_time_is_kept/1}).
--eqwalizer({nowarn_function, failed_exports_are_dropped_and_reported/1}).
--eqwalizer({nowarn_function, full_queue_drops_and_reports/1}).
--eqwalizer({nowarn_function, queue_limit_holds_while_an_export_is_blocked/1}).
--eqwalizer({nowarn_function, removing_the_handler_exports_the_batch/1}).
--eqwalizer({nowarn_function, a_removed_handler_can_be_added_again/1}).
--eqwalizer({nowarn_function, removing_the_handler_shuts_the_exporter_down/1}).
--eqwalizer({nowarn_function, logs_without_an_exporter_are_reported_once/1}).
--eqwalizer({nowarn_function, logs_left_unsent_at_removal_are_reported/1}).
--eqwalizer({nowarn_function, logs_sent_during_removal_are_reported/1}).
--eqwalizer({nowarn_function, supervisor_shutdown_waits_for_the_final_export/1}).
+-eqwalizer({nowarn_function, add_handler/2}).
+-eqwalizer({nowarn_function, add_handler/3}).
 -eqwalizer({nowarn_function, handler_config_can_be_updated/1}).
+-eqwalizer({nowarn_function, logger_config_calls_do_not_wait_for_an_export/1}).
 -eqwalizer({nowarn_function, init_per_suite/1}).
 
 -include_lib("stdlib/include/assert.hrl").
@@ -29,19 +17,25 @@ all() ->
      force_flush_exports_buffered_logs,
      force_flush_with_empty_batch,
      force_flush_unknown_handler,
+     force_flush_honours_its_timeout_while_an_export_is_blocked,
      logged_and_observed_time,
      caller_observed_time_is_kept,
      failed_exports_are_dropped_and_reported,
      full_queue_drops_and_reports,
      queue_limit_holds_while_an_export_is_blocked,
+     a_full_batch_is_exported_without_waiting,
      removing_the_handler_exports_the_batch,
      a_removed_handler_can_be_added_again,
      removing_the_handler_shuts_the_exporter_down,
      logs_without_an_exporter_are_reported_once,
      logs_left_unsent_at_removal_are_reported,
      logs_sent_during_removal_are_reported,
+     an_exporter_shutdown_crash_still_reports_drops,
+     every_log_sent_while_the_handler_is_removed_is_accounted_for,
      supervisor_shutdown_waits_for_the_final_export,
-     handler_config_can_be_updated].
+     a_stopped_handler_process_removes_its_handler,
+     handler_config_can_be_updated,
+     logger_config_calls_do_not_wait_for_an_export].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -68,18 +62,14 @@ end_per_suite(Config) ->
 %% handler from exporting later logs.
 exports_logs_after_idle_interval(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => info,
-                              exporter => {?MODULE, {logs, self()}},
-                              scheduled_delay_ms => 1}),
+    ok = add_handler(HandlerId, #{level => info,
+                                  exporter => {?MODULE, {logs, self()}},
+                                  scheduled_delay_ms => 1}),
 
-    %% Let several export intervals elapse with no logs — the condition that
-    %% used to wedge the handler.
     timer:sleep(200),
     ok = flush(),
 
-    %% A log emitted after the idle period must still be exported.
-    logger:log(info, "post-idle log line", #{}),
+    emit(info, "post-idle log line"),
 
     try
         receive
@@ -93,12 +83,11 @@ exports_logs_after_idle_interval(_Config) ->
 
 force_flush_exports_buffered_logs(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => info,
-                              exporter => {?MODULE, {logs, self()}},
-                              scheduled_delay_ms => timer:hours(1)}),
+    ok = add_handler(HandlerId, #{level => info,
+                                  exporter => {?MODULE, {logs, self()}},
+                                  scheduled_delay_ms => timer:hours(1)}),
     try
-        logger:log(info, "flushed log line", #{}),
+        emit(info, "flushed log line"),
         ok = otel_log_handler:force_flush(HandlerId),
         receive
             {logs, {Batch, _}} ->
@@ -118,10 +107,9 @@ force_flush_exports_buffered_logs(_Config) ->
 
 force_flush_with_empty_batch(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => info,
-                              exporter => {?MODULE, {logs, self()}},
-                              scheduled_delay_ms => timer:hours(1)}),
+    ok = add_handler(HandlerId, #{level => info,
+                                  exporter => {?MODULE, {logs, self()}},
+                                  scheduled_delay_ms => timer:hours(1)}),
     try
         ok = otel_log_handler:force_flush(HandlerId),
         receive
@@ -137,19 +125,38 @@ force_flush_unknown_handler(_Config) ->
     {error, {not_found, no_such_handler}} = otel_log_handler:force_flush(no_such_handler),
     {error, {not_otel_log_handler, logger_std_h}} = otel_log_handler:force_flush(default).
 
+force_flush_honours_its_timeout_while_an_export_is_blocked(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 50}),
+    try
+        emit(warning, <<"blocks the export">>),
+        receive
+            {export, Exporter, _} ->
+                Started = erlang:monotonic_time(millisecond),
+                ?assertMatch({error, {timeout, _}}, otel_log_handler:force_flush(HandlerId, 100)),
+                ?assert(erlang:monotonic_time(millisecond) - Started < 1000),
+                Exporter ! {export_result, ok}
+        after
+            5000 -> ct:fail(no_export)
+        end
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
 %% The record carries the `time' set by the caller, and an observed time read
 %% during the `logger:log' call, not at export.
 logged_and_observed_time(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => info,
-                              exporter => {?MODULE, {logs, self()}},
-                              scheduled_delay_ms => 500}),
+    ok = add_handler(HandlerId, #{level => info,
+                                  exporter => {?MODULE, {logs, self()}},
+                                  scheduled_delay_ms => 500}),
     LoggedTime = 1700000000123456,
     Msg = <<"observed time log line">>,
 
     Before = os:system_time(nanosecond),
-    logger:log(info, Msg, #{time => LoggedTime}),
+    emit(info, Msg, #{time => LoggedTime}),
     After = os:system_time(nanosecond),
 
     try
@@ -176,13 +183,12 @@ logged_and_observed_time(_Config) ->
 %% A caller that sets `otel_observed_time' keeps its own value.
 caller_observed_time_is_kept(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => info,
-                              exporter => {?MODULE, {logs, self()}},
-                              scheduled_delay_ms => 500}),
+    ok = add_handler(HandlerId, #{level => info,
+                                  exporter => {?MODULE, {logs, self()}},
+                                  scheduled_delay_ms => 500}),
     ObservedTime = 1700000000123456789,
     Msg = <<"caller observed time log line">>,
-    logger:log(info, Msg, #{otel_observed_time => ObservedTime}),
+    emit(info, Msg, #{otel_observed_time => ObservedTime}),
     try
         receive
             {logs, {Batch, HandlerConfig}} ->
@@ -199,29 +205,21 @@ caller_observed_time_is_kept(_Config) ->
         _ = logger:remove_handler(HandlerId)
     end.
 
-flush() ->
-    receive
-        {logs, _} -> flush()
-    after
-        0 -> ok
-    end.
-
 %% A failed export is dropped, not retried, and the drop is reported to the
 %% other handlers but not exported by this one.
 failed_exports_are_dropped_and_reported(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => warning,
-                              exporter => {?MODULE, {replies, self()}},
-                              scheduled_delay_ms => 100}),
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 100}),
     try
-        logger:log(warning, <<"first">>),
+        emit(warning, <<"first">>),
         ?assertEqual([<<"first">>], export_replying(failed_retryable)),
-        ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
-        logger:log(warning, <<"second">>),
+        ?assertEqual(1, drop_report()),
+        emit(warning, <<"second">>),
         ?assertEqual([<<"second">>], export_replying(failed_not_retryable)),
-        ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
-        logger:log(warning, <<"third">>),
+        ?assertEqual(1, drop_report()),
+        emit(warning, <<"third">>),
         ?assertEqual([<<"third">>], export_replying(ok))
     after
         _ = logger:remove_handler(HandlerId)
@@ -229,15 +227,14 @@ failed_exports_are_dropped_and_reported(_Config) ->
 
 full_queue_drops_and_reports(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => warning,
-                              exporter => {?MODULE, {replies, self()}},
-                              max_queue_size => 2,
-                              scheduled_delay_ms => 500}),
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  max_queue_size => 2,
+                                  scheduled_delay_ms => 500}),
     try
-        [logger:log(warning, Body) || Body <- [<<"1">>, <<"2">>, <<"3">>, <<"4">>]],
+        [emit(warning, Body) || Body <- [<<"1">>, <<"2">>, <<"3">>, <<"4">>]],
         ?assertEqual([<<"1">>, <<"2">>], export_replying(ok)),
-        ?assertEqual(<<"OpenTelemetry log handler dropped 2 log records">>, drop_report())
+        ?assertEqual(2, drop_report())
     after
         _ = logger:remove_handler(HandlerId)
     end.
@@ -246,17 +243,16 @@ full_queue_drops_and_reports(_Config) ->
 %% they reach the handler's mailbox.
 queue_limit_holds_while_an_export_is_blocked(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => warning,
-                              exporter => {?MODULE, {replies, self()}},
-                              max_queue_size => 2,
-                              scheduled_delay_ms => 100}),
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  max_queue_size => 2,
+                                  scheduled_delay_ms => 100}),
     try
-        logger:log(warning, <<"1">>),
+        emit(warning, <<"1">>),
         receive
             {export, Exporter, {Batch, _}} ->
                 [[#{msg := {string, <<"1">>}}]] = maps:values(Batch),
-                [logger:log(warning, Body) || Body <- [<<"2">>, <<"3">>, <<"4">>, <<"5">>]],
+                [emit(warning, Body) || Body <- [<<"2">>, <<"3">>, <<"4">>, <<"5">>]],
                 {message_queue_len, 1} =
                     process_info(whereis(otel_log_handler_queue_limit_holds_while_an_export_is_blocked),
                                  message_queue_len),
@@ -264,19 +260,35 @@ queue_limit_holds_while_an_export_is_blocked(_Config) ->
         after
             5000 -> ct:fail(no_export)
         end,
-        ?assertEqual(<<"OpenTelemetry log handler dropped 3 log records">>, drop_report()),
+        ?assertEqual(3, drop_report()),
         ?assertEqual([<<"2">>], export_replying(ok))
     after
         _ = logger:remove_handler(HandlerId)
     end.
 
+a_full_batch_is_exported_without_waiting(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  max_export_batch_size => 2,
+                                  scheduled_delay_ms => timer:hours(1)}),
+    [emit(warning, Body) || Body <- [<<"1">>, <<"2">>, <<"3">>]],
+    ?assertEqual([<<"1">>, <<"2">>], export_replying(ok)),
+    receive
+        {export, _, _} -> ct:fail(exported_a_partial_batch)
+    after
+        200 -> ok
+    end,
+    Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
+    ?assertEqual([<<"3">>], export_replying(ok)),
+    unlink(Remover).
+
 removing_the_handler_exports_the_batch(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => warning,
-                              exporter => {?MODULE, {replies, self()}},
-                              scheduled_delay_ms => 60000}),
-    logger:log(warning, <<"buffered">>),
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 60000}),
+    emit(warning, <<"buffered">>),
     Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
     ?assertEqual([<<"buffered">>], export_replying(ok)),
     unlink(Remover).
@@ -284,15 +296,14 @@ removing_the_handler_exports_the_batch(_Config) ->
 a_removed_handler_can_be_added_again(_Config) ->
     HandlerId = ?FUNCTION_NAME,
     HandlerConfig = #{level => info, exporter => {?MODULE, {logs, self()}}},
-    ok = logger:add_handler(HandlerId, otel_log_handler, HandlerConfig),
+    ok = add_handler(HandlerId, HandlerConfig),
     ok = logger:remove_handler(HandlerId),
-    ok = logger:add_handler(HandlerId, otel_log_handler, HandlerConfig),
+    ok = add_handler(HandlerId, HandlerConfig),
     ok = logger:remove_handler(HandlerId).
 
 removing_the_handler_shuts_the_exporter_down(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => info, exporter => {?MODULE, {shutdowns, self()}}}),
+    ok = add_handler(HandlerId, #{level => info, exporter => {?MODULE, {shutdowns, self()}}}),
     ok = logger:remove_handler(HandlerId),
     receive
         exporter_shut_down -> ok
@@ -303,15 +314,14 @@ removing_the_handler_shuts_the_exporter_down(_Config) ->
 %% The drop report is not itself queued, so it is not reported as a drop.
 logs_without_an_exporter_are_reported_once(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => warning,
-                              exporter => none,
-                              scheduled_delay_ms => 50}),
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => none,
+                                  scheduled_delay_ms => 50}),
     try
-        logger:log(warning, <<"no exporter">>),
-        ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
+        emit(warning, <<"no exporter">>),
+        ?assertEqual(1, drop_report()),
         receive
-            {drop_report, Msg} -> ct:fail({reported_again, Msg})
+            {drop_report, Dropped} -> ct:fail({reported_again, Dropped})
         after
             500 -> ok
         end
@@ -321,42 +331,100 @@ logs_without_an_exporter_are_reported_once(_Config) ->
 
 logs_left_unsent_at_removal_are_reported(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => warning,
-                              exporter => {?MODULE, {replies, self()}},
-                              scheduled_delay_ms => 60000}),
-    logger:log(warning, <<"never sent">>),
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 60000}),
+    emit(warning, <<"never sent">>),
     Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
     ?assertEqual([<<"never sent">>], export_replying(failed_retryable)),
-    ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
+    ?assertEqual(1, drop_report()),
     unlink(Remover).
 
 logs_sent_during_removal_are_reported(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => warning,
-                              exporter => {?MODULE, {replies, self()}},
-                              scheduled_delay_ms => 60000}),
-    logger:log(warning, <<"buffered">>),
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 60000}),
+    emit(warning, <<"buffered">>),
     Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
     receive
         {export, Exporter, _} ->
-            logger:log(warning, <<"sent during removal">>),
+            emit(warning, <<"sent during removal">>),
             Exporter ! {export_result, ok}
     after
         5000 -> ct:fail(no_export)
     end,
-    ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
+    ?assertEqual(1, drop_report()),
     unlink(Remover).
+
+an_exporter_shutdown_crash_still_reports_drops(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {crashing_shutdown, self()}},
+                                  scheduled_delay_ms => 60000}),
+    emit(warning, <<"buffered">>),
+    Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
+    receive
+        {export, Exporter, _} ->
+            emit(warning, <<"sent during removal">>),
+            Exporter ! {export_result, ok}
+    after
+        5000 -> ct:fail(no_export)
+    end,
+    ?assertEqual(1, drop_report()),
+    unlink(Remover).
+
+%% Every record the handler is given while it is being removed is either
+%% exported or reported as dropped.
+every_log_sent_while_the_handler_is_removed_is_accounted_for(_Config) ->
+    [removal_round(Round) || Round <- lists:seq(1, 20)],
+    ok.
+
+removal_round(Round) ->
+    HandlerId = list_to_atom("removal_round_" ++ integer_to_list(Round)),
+    Seen = atomics:new(1, []),
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {counts, self()}},
+                                  scheduled_delay_ms => 5},
+                     Seen),
+    Loggers = [spawn_monitor(fun() -> log_until_stopped() end) || _ <- lists:seq(1, 8)],
+    timer:sleep(20),
+    ok = logger:remove_handler(HandlerId),
+    [begin
+         Logger ! stop,
+         receive {'DOWN', Ref, process, Logger, normal} -> ok end
+     end || {Logger, Ref} <- Loggers],
+    ?assertEqual(atomics:get(Seen, 1), exported() + drops()).
+
+log_until_stopped() ->
+    emit(warning, <<"racing removal">>),
+    receive
+        stop -> ok
+    after
+        0 -> log_until_stopped()
+    end.
+
+exported() ->
+    receive
+        {exported, N} -> N + exported()
+    after
+        0 -> 0
+    end.
+
+drops() ->
+    receive
+        {drop_report, N} -> N + drops()
+    after
+        100 -> 0
+    end.
 
 supervisor_shutdown_waits_for_the_final_export(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => warning,
-                              exporter => {?MODULE, {replies, self()}},
-                              scheduled_delay_ms => 60000}),
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 60000}),
     try
-        logger:log(warning, <<"buffered">>),
+        emit(warning, <<"buffered">>),
         Test = self(),
         spawn_link(fun() ->
                            Test ! {terminated, supervisor:terminate_child(opentelemetry_experimental_sup, HandlerId)}
@@ -368,7 +436,7 @@ supervisor_shutdown_waits_for_the_final_export(_Config) ->
         after
             5000 -> ct:fail(no_export)
         end,
-        ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
+        ?assertEqual(1, drop_report()),
         receive
             {terminated, Result} -> ?assertEqual(ok, Result)
         after
@@ -378,32 +446,120 @@ supervisor_shutdown_waits_for_the_final_export(_Config) ->
         _ = logger:remove_handler(HandlerId)
     end.
 
+%% A handler whose process stopped for any reason but removal is removed, and
+%% records logged in the meantime are reported.
+a_stopped_handler_process_removes_its_handler(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 60000}),
+    emit(warning, <<"buffered">>),
+    Terminator = spawn_link(fun() -> ok = supervisor:terminate_child(opentelemetry_experimental_sup, HandlerId) end),
+    receive
+        {export, Exporter, _} ->
+            emit(warning, <<"sent while the process stops">>),
+            Exporter ! {export_result, ok}
+    after
+        5000 -> ct:fail(no_export)
+    end,
+    ?assertEqual(1, drop_report()),
+    ok = wait_until_removed(HandlerId, 50),
+    unlink(Terminator).
+
+wait_until_removed(HandlerId, 0) ->
+    ct:fail({still_installed, HandlerId});
+wait_until_removed(HandlerId, Tries) ->
+    case logger:get_handler_config(HandlerId) of
+        {error, {not_found, HandlerId}} ->
+            ok;
+        {ok, _} ->
+            timer:sleep(20),
+            wait_until_removed(HandlerId, Tries - 1)
+    end.
+
 handler_config_can_be_updated(_Config) ->
     HandlerId = ?FUNCTION_NAME,
-    ok = logger:add_handler(HandlerId, otel_log_handler,
-                            #{level => info,
-                              exporter => {?MODULE, {replies, self()}},
-                              scheduled_delay_ms => 100}),
+    ok = add_handler(HandlerId, #{level => info,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 100}),
     try
         ok = logger:update_handler_config(HandlerId, max_queue_size, 1),
         ok = logger:set_handler_config(HandlerId, level, warning),
-        {ok, #{level := warning, max_queue_size := 1}} = logger:get_handler_config(HandlerId),
-        [logger:log(warning, Body) || Body <- [<<"1">>, <<"2">>]],
+        {ok, #{level := warning, max_queue_size := 1} = Config} = logger:get_handler_config(HandlerId),
+        ?assertNot(maps:is_key(regname, Config)),
+        ?assertNot(maps:is_key(queue_counts, Config)),
+        [emit(warning, Body) || Body <- [<<"1">>, <<"2">>]],
         ?assertEqual([<<"1">>], export_replying(ok)),
-        ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report())
+        ?assertEqual(1, drop_report())
     after
         _ = logger:remove_handler(HandlerId)
     end.
 
+logger_config_calls_do_not_wait_for_an_export(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 50}),
+    try
+        emit(warning, <<"blocks the export">>),
+        receive
+            {export, Exporter, _} ->
+                {Micros, ok} = timer:tc(fun() ->
+                                                ok = logger:update_handler_config(HandlerId, max_queue_size, 10),
+                                                {ok, _} = logger:get_handler_config(HandlerId),
+                                                ok
+                                        end),
+                ?assert(Micros < 1000000),
+                Exporter ! {export_result, ok}
+        after
+            5000 -> ct:fail(no_export)
+        end
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+%% --- helpers ---
+
+add_handler(HandlerId, Config) ->
+    add_handler(HandlerId, Config, undefined).
+
+add_handler(HandlerId, Config, Seen) ->
+    logger:add_handler(HandlerId, otel_log_handler,
+                       Config#{filters => [{suite_records, {fun ?MODULE:suite_records/2, Seen}}]}).
+
+%% Other applications log too; the handlers under test only take this suite's records.
+suite_records(LogEvent=#{meta := #{otel_log_handler_SUITE := true}}, Seen) ->
+    case Seen of
+        undefined -> ok;
+        _ -> atomics:add(Seen, 1, 1)
+    end,
+    LogEvent;
+suite_records(_LogEvent, _Seen) ->
+    stop.
+
+emit(Level, Msg) ->
+    emit(Level, Msg, #{}).
+
+emit(Level, Msg, Meta) ->
+    logger:log(Level, Msg, Meta#{?MODULE => true}).
+
+flush() ->
+    receive
+        {logs, _} -> flush()
+    after
+        0 -> ok
+    end.
+
 %% --- logger handler that forwards the log handler's drop reports to the test process ---
-log(#{msg := Msg, meta := #{domain := [otel_log_handler]}}, #{config := #{test_pid := Pid}}) ->
-    Pid ! {drop_report, body(Msg)};
+log(#{msg := {"OpenTelemetry log handler dropped ~b log records", [Dropped]},
+      meta := #{domain := [otel_log_handler]}}, #{config := #{test_pid := Pid}}) ->
+    Pid ! {drop_report, Dropped};
 log(_LogEvent, _Config) ->
     ok.
 
 drop_report() ->
     receive
-        {drop_report, Msg} -> Msg
+        {drop_report, Dropped} -> Dropped
     after
         5000 -> ct:fail(no_drop_report)
     end.
@@ -433,16 +589,19 @@ body({Format, Args}) ->
 %% --- otel_exporter test double (logs signal) ---
 init({logs, Pid}) ->
     {ok, Pid};
-init({replies, Pid}) ->
-    {ok, {replies, Pid}};
-init({shutdowns, Pid}) ->
-    {ok, {shutdowns, Pid}}.
+init({Kind, Pid}) ->
+    {ok, {Kind, Pid}}.
 
-export(Logs, _Resource, {replies, Pid}) ->
+export({Batch, _}, _Resource, {counts, Pid}) ->
+    Pid ! {exported, lists:sum([length(Events) || Events <- maps:values(Batch)])},
+    ok;
+export(Logs, _Resource, {Kind, Pid}) when Kind =:= replies ; Kind =:= crashing_shutdown ->
     Pid ! {export, self(), Logs},
     receive
         {export_result, Result} -> Result
     end;
+export(_Logs, _Resource, {shutdowns, _Pid}) ->
+    ok;
 export(Logs, _Resource, Pid) ->
     Pid ! {logs, Logs},
     ok.
@@ -450,5 +609,7 @@ export(Logs, _Resource, Pid) ->
 shutdown({shutdowns, Pid}) ->
     Pid ! exporter_shut_down,
     ok;
+shutdown({crashing_shutdown, _Pid}) ->
+    erlang:error(shutdown_failed);
 shutdown(_) ->
     ok.

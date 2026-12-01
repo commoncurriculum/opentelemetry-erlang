@@ -70,7 +70,7 @@ collect(ReaderPid) ->
     ReaderPid ! collect.
 
 call_collect(ReaderPid) ->
-    gen_server:call(ReaderPid, collect).
+    gen_server:call(ReaderPid, collect, infinity).
 
 shutdown(ReaderPid) ->
     gen_server:call(ReaderPid, shutdown).

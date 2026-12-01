@@ -114,7 +114,8 @@
                 headers :: otel_exporter_otlp:headers(),
                 compression :: otel_exporter_otlp:compression() | undefined,
                 grpc_metadata :: map() | undefined,
-                endpoints :: [otel_exporter_otlp:endpoint_map()]}).
+                endpoints :: [otel_exporter_otlp:endpoint_map()],
+                timeout :: timeout()}).
 
 %% @doc Initialize the exporter based on the provided configuration.
 -spec init(otel_exporter_otlp:opts()) -> {ok, #state{}}.
@@ -127,34 +128,40 @@ init(Opts) ->
                headers := Headers,
                compression := Compression,
                grpc_metadata := Metadata,
-               protocol := grpc}} ->
+               protocol := grpc,
+               timeout := Timeout}} ->
             {ok, #state{channel=Channel,
                         channel_pid=ChannelPid,
                         endpoints=Endpoints,
                         headers=Headers,
                         compression=Compression,
                         grpc_metadata=Metadata,
-                        protocol=grpc}};
+                        protocol=grpc,
+                        timeout=Timeout}};
         {ok, #{httpc_profile := HttpcProfile,
                endpoints := Endpoints,
                headers := Headers,
                compression := Compression,
-               protocol := http_protobuf}} ->
+               protocol := http_protobuf,
+               timeout := Timeout}} ->
             {ok, #state{httpc_profile=HttpcProfile,
                         endpoints=Endpoints,
                         headers=Headers,
                         compression=Compression,
-                        protocol=http_protobuf}};
+                        protocol=http_protobuf,
+                        timeout=Timeout}};
         {ok, #{httpc_profile := HttpcProfile,
                endpoints := Endpoints,
                headers := Headers,
                compression := Compression,
-               protocol := http_json}} ->
+               protocol := http_json,
+               timeout := Timeout}} ->
             {ok, #state{httpc_profile=HttpcProfile,
                         endpoints=Endpoints,
                         headers=Headers,
                         compression=Compression,
-                        protocol=http_json}}
+                        protocol=http_json,
+                        timeout=Timeout}}
     end.
 
 %% @doc Export OTLP protocol telemery data to the configured endpoints.
@@ -164,6 +171,7 @@ export(Metrics, Resource, #state{protocol=http_protobuf,
                                  httpc_profile=HttpcProfile,
                                  headers=Headers,
                                  compression=Compression,
+                                 timeout=Timeout,
                                  endpoints=[#{scheme := Scheme,
                                               host := Host,
                                               path := Path,
@@ -184,18 +192,19 @@ export(Metrics, Resource, #state{protocol=http_protobuf,
                 ProtoMap ->
                     Body = opentelemetry_exporter_metrics_service_pb:encode_msg(ProtoMap,
                                                                                 export_metrics_service_request),
-                    otel_exporter_otlp:export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile)
+                    otel_exporter_otlp:export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile, Timeout)
             end
     end;
 export(Metrics, Resource, #state{protocol=grpc,
                                  grpc_metadata=Metadata,
-                                 channel=Channel}) ->
+                                 channel=Channel,
+                                 timeout=Timeout}) ->
     case otel_otlp_metrics:to_proto(Metrics, Resource) of
         empty ->
             ok;
         Request ->
             GrpcCtx = ctx:new(),
-            otel_exporter_otlp:export_grpc(GrpcCtx, opentelemetry_metrics_service, Metadata, Request, Channel)
+            otel_exporter_otlp:export_grpc(GrpcCtx, opentelemetry_metrics_service, Metadata, Request, Channel, Timeout)
     end;
 export(_Metrics, _Resource, _State) ->
     {error, unimplemented}.
@@ -225,6 +234,7 @@ merge_with_environment(Opts) ->
                                               otlp_metrics_headers,
                                               otlp_metrics_protocol,
                                               otlp_metrics_compression,
+                                              otlp_metrics_timeout,
                                               ?DEFAULT_METRICS_PATH).
 
 config_mapping() ->
@@ -246,8 +256,8 @@ config_mapping() ->
      %% {"OTEL_EXPORTER_OTLP_CERTIFICATE", otlp_certificate, path},
      %% {"OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", otlp_metrics_certificate, path},
 
-     %% {"OTEL_EXPORTER_OTLP_TIMEOUT", otlp_timeout, integer},
-     %% {"OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", otlp_metrics_timeout, integer}
+     {"OTEL_EXPORTER_OTLP_TIMEOUT", otlp_timeout, integer},
+     {"OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", otlp_metrics_timeout, integer},
 
      {"OTEL_EXPORTER_SSL_OPTIONS", ssl_options, key_value_list}
     ].
