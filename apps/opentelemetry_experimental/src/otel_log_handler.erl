@@ -40,6 +40,7 @@
 
 -type config() :: #{id => logger:handler_id(),
                     regname := atom(),
+                    pid := pid(),
                     queue_counts := atomics:atomics_ref(),
                     config => term(),
                     level => logger:level() | all | none,
@@ -94,8 +95,8 @@ adding_handler(#{id := Id,
           type     => worker,
           modules  => [?MODULE]},
     case supervisor:start_child(opentelemetry_experimental_sup, ChildSpec) of
-        {ok, _Pid} ->
-            {ok, Config1};
+        {ok, Pid} ->
+            {ok, Config1#{pid => Pid}};
         {error, {Reason, Ch}} when is_tuple(Ch), element(1, Ch) == child ->
             {error, Reason};
         {error, _Reason}=Error ->
@@ -138,10 +139,11 @@ force_flush(HandlerId, Timeout) ->
       NewConfig :: config(),
       Config :: config(),
       Reason :: term().
-changing_config(_SetOrUpdate, #{regname := RegName, queue_counts := QueueCounts}, NewConfig) ->
+changing_config(_SetOrUpdate, #{regname := RegName, pid := Pid, queue_counts := QueueCounts}, NewConfig) ->
     Config = NewConfig#{regname => RegName,
+                        pid => Pid,
                         queue_counts => QueueCounts},
-    gen_statem:cast(RegName, {changing_config, Config}),
+    gen_statem:cast(Pid, {changing_config, Config}),
     {ok, Config}.
 
 %%%-----------------------------------------------------------------
@@ -149,11 +151,16 @@ changing_config(_SetOrUpdate, #{regname := RegName, queue_counts := QueueCounts}
 -spec removing_handler(Config) -> ok when
       Config :: config().
 %% logger_server waits for this to return before any other handler config call, so the process
-%% exports what it has after it returns: `close' queues behind every record already cast.
-removing_handler(#{regname := RegName, queue_counts := QueueCounts}) ->
+%% exports what it has after it returns: `close' queues behind every record already cast. Records
+%% go to the pid, so a caller still holding this config never reaches a handler added after it;
+%% the name, used only by force_flush, is freed for that handler.
+removing_handler(#{regname := RegName, pid := Pid, queue_counts := QueueCounts}) ->
     _ = atomics:compare_exchange(QueueCounts, ?LIFECYCLE, ?OPEN, ?CLOSING),
-    gen_statem:cast(RegName, close),
-    try unregister(RegName) catch error:badarg -> ok end,
+    gen_statem:cast(Pid, close),
+    case whereis(RegName) of
+        Pid -> try unregister(RegName) catch error:badarg -> ok end;
+        _ -> ok
+    end,
     ok.
 
 %%%-----------------------------------------------------------------
@@ -163,7 +170,7 @@ removing_handler(#{regname := RegName, queue_counts := QueueCounts}) ->
       Config :: config().
 log(#{meta := #{domain := [?MODULE]}}, _Config) ->
     ok;
-log(LogEvent=#{meta := Metadata}, Config=#{regname := RegName, queue_counts := QueueCounts}) ->
+log(LogEvent=#{meta := Metadata}, Config=#{pid := Pid, queue_counts := QueueCounts}) ->
     case atomics:get(QueueCounts, ?LIFECYCLE) of
         ?OPEN ->
             Queued = atomics:add_get(QueueCounts, ?QUEUED, 1),
@@ -172,7 +179,7 @@ log(LogEvent=#{meta := Metadata}, Config=#{regname := RegName, queue_counts := Q
                     atomics:sub(QueueCounts, ?QUEUED, 1),
                     count_dropped(QueueCounts, 1);
                 false ->
-                    gen_statem:cast(RegName, {log, scope(LogEvent), LogEvent#{meta => observed_time(Metadata)}}),
+                    gen_statem:cast(Pid, {log, scope(LogEvent), LogEvent#{meta => observed_time(Metadata)}}),
                     case atomics:get(QueueCounts, ?LIFECYCLE) of
                         ?CLOSED ->
                             count_dropped(QueueCounts, atomics:exchange(QueueCounts, ?QUEUED, 0));
@@ -202,7 +209,7 @@ observed_time(Metadata) ->
 -spec filter_config(Config) -> Config when
       Config :: config().
 filter_config(Config) ->
-    maps:without([regname, queue_counts], Config).
+    maps:without([regname, pid, queue_counts], Config).
 
 init([_RegName, Config=#{queue_counts := QueueCounts}]) ->
     process_flag(trap_exit, true),

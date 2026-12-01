@@ -35,7 +35,8 @@ all() ->
      handler_config_can_be_updated,
      logger_config_calls_do_not_wait_for_an_export,
      removing_the_handler_does_not_wait_for_its_exports,
-     a_stopping_handler_process_does_not_block_logger_config_calls].
+     a_stopping_handler_process_does_not_block_logger_config_calls,
+     a_caller_holding_a_removed_handlers_config_never_reaches_its_successor].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -513,6 +514,30 @@ a_stopping_handler_process_does_not_block_logger_config_calls(_Config) ->
         5000 -> ct:fail(no_export)
     end,
     unlink(Terminator).
+
+%% A logger caller can read a handler's config just before the handler is removed and log with
+%% it after a handler with the same id was added.
+a_caller_holding_a_removed_handlers_config_never_reaches_its_successor(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    {ok, Stale} = otel_log_handler:adding_handler(#{id => HandlerId, module => otel_log_handler,
+                                                    exporter => {?MODULE, {logs, self()}}}),
+    StaleRef = monitor(process, maps:get(pid, Stale)),
+    ok = otel_log_handler:removing_handler(Stale),
+    receive {'DOWN', StaleRef, process, _, _} -> ok end,
+    ok = add_handler(HandlerId, #{level => warning, exporter => {?MODULE, {logs, self()}},
+                                  scheduled_delay_ms => 60000}),
+    try
+        ok = otel_log_handler:log(#{level => warning, msg => {string, "stale"}, meta => #{time => 0}}, Stale),
+        ?assertEqual(1, drop_report()),
+        ok = otel_log_handler:force_flush(HandlerId),
+        receive
+            {logs, Logs} -> ct:fail({successor_exported, Logs})
+        after
+            0 -> ok
+        end
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
 
 %% --- helpers ---
 

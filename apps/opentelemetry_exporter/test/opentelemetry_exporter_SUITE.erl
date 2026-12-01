@@ -19,7 +19,8 @@ all() ->
 
 groups() ->
     [{functional, [], [configuration, span_round_trip, span_flags, ets_instrumentation_info, to_any_value_boolean, to_attributes,
-                       http_export_times_out]},
+                       http_export_times_out, grpc_export_without_a_deadline,
+                       experimental_0_6_can_still_call_the_exporter]},
      {grpc, [], [verify_export]},
      {grpc_gzip, [], [verify_export]},
      {http_protobuf, [], [verify_export, user_agent]},
@@ -612,3 +613,18 @@ user_agent(Config) ->
     ?assertMatch(ok, opentelemetry_exporter:export(traces, Tid, Resource, State)),
     ?assert(meck:validate(httpc)),
     meck:unload(httpc).
+
+grpc_export_without_a_deadline(_Config) ->
+    {ok, _} = application:ensure_all_started(grpcbox),
+    ?assertEqual(error, otel_exporter_otlp:export_grpc(ctx:new(), opentelemetry_trace_service, #{}, #{},
+                                                       no_such_channel, infinity)).
+
+%% The hex release of opentelemetry_experimental 0.6.0 calls these.
+experimental_0_6_can_still_call_the_exporter(_Config) ->
+    {module, otel_exporter_otlp} = code:ensure_loaded(otel_exporter_otlp),
+    [?assert(erlang:function_exported(otel_exporter_otlp, F, A))
+     || {F, A} <- [{export_http, 6}, {export_grpc, 5}, {merge_with_environment, 8}]],
+    ?assertMatch(#{timeout := 10000},
+                 otel_exporter_otlp:merge_with_environment([], [], #{}, otlp_traces_endpoint, otlp_traces_headers,
+                                                           otlp_traces_protocol, otlp_traces_compression,
+                                                           "/v1/traces")).

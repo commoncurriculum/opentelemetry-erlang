@@ -19,9 +19,12 @@
 -module(otel_exporter_otlp).
 
 -export([init/1,
+         export_http/6,
          export_http/7,
+         export_grpc/5,
          export_grpc/6,
          endpoints/2,
+         merge_with_environment/8,
          merge_with_environment/9]).
 
 -include_lib("kernel/include/logger.hrl").
@@ -184,6 +187,18 @@ start_httpc(Opts) ->
     end,
     HttpcProfile.
 
+%% The arities without a timeout are what opentelemetry_experimental 0.6.0 calls.
+export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->
+    export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile, ?DEFAULT_TIMEOUT_MS).
+
+export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel) ->
+    export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel, ?DEFAULT_TIMEOUT_MS).
+
+merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, SignalHeadersConfigKey,
+                       SignalProtocolConfigKey, SignalCompressionConfigKey, DefaultPath) ->
+    merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, SignalHeadersConfigKey,
+                           SignalProtocolConfigKey, SignalCompressionConfigKey, otlp_timeout, DefaultPath).
+
 %% @doc Export OTLP protocol telemery data to the configured endpoints.
 export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile, Timeout) ->
     {NewHeaders, NewBody} =
@@ -206,9 +221,7 @@ export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile, Timeo
     end.
 
 export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel, Timeout) ->
-    GrpcCtx1 = grpcbox_metadata:append_to_outgoing_ctx(
-                 ctx:with_deadline_after(GrpcCtx, Timeout, millisecond),
-                 Metadata),
+    GrpcCtx1 = grpcbox_metadata:append_to_outgoing_ctx(with_deadline(GrpcCtx, Timeout), Metadata),
     case GrpcServiceModule:export(GrpcCtx1, Request, #{channel => Channel}) of
         {ok, _Response, _ResponseMetadata} ->
             ok;
@@ -222,6 +235,11 @@ export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel, Timeout) ->
             ?LOG_INFO("OTLP grpc export failed with error: ~p", [Reason]),
             error
     end.
+
+with_deadline(GrpcCtx, infinity) ->
+    GrpcCtx;
+with_deadline(GrpcCtx, Timeout) ->
+    ctx:with_deadline_after(GrpcCtx, Timeout, millisecond).
 
 grpcbox_endpoints(Endpoints) ->
     [{scheme(Scheme), Host, Port, maps:get(ssl_options, Endpoint, [])} ||
