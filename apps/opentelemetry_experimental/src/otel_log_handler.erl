@@ -40,6 +40,7 @@
 
 -type config() :: #{id => logger:handler_id(),
                     regname := atom(),
+                    queue_counts := atomics:atomics_ref(),
                     config => term(),
                     level => logger:level() | all | none,
                     module => module(),
@@ -51,20 +52,21 @@
 -define(DEFAULT_MAX_QUEUE_SIZE, 2048).
 -define(DEFAULT_SCHEDULED_DELAY_MS, timer:seconds(5)).
 
+-define(QUEUED, 1).
+-define(DROPPED, 2).
+
 -define(name_to_reg_name(Module, Id),
         list_to_atom(lists:concat([Module, "_", Id]))).
 
 -record(data, {exporter             :: {module(), term()} | undefined,
                exporter_config      :: {module(), term()} | undefined,
                resource             :: otel_resource:t(),
-
-               max_queue_size       :: integer() | infinity,
+               queue_counts         :: atomics:atomics_ref(),
                scheduled_delay_ms   :: integer(),
 
-               config :: #{},
-               batch  :: #{opentelemetry:instrumentation_scope() => [logger:log_event()]},
-               queued  = 0 :: non_neg_integer(),
-               dropped = 0 :: non_neg_integer()}).
+               config     :: config(),
+               batch      :: #{opentelemetry:instrumentation_scope() => [logger:log_event()]},
+               batch_size :: non_neg_integer()}).
 
 start_link(RegName, Config) ->
     gen_statem:start_link({local, RegName}, ?MODULE, [RegName, Config], []).
@@ -75,18 +77,20 @@ start_link(RegName, Config) ->
 adding_handler(#{id := Id,
                  module := Module}=Config) ->
     RegName = ?name_to_reg_name(Module, Id),
+    Config1 = Config#{regname => RegName,
+                      queue_counts => atomics:new(2, [])},
     ChildSpec =
         #{id       => Id,
-          start    => {?MODULE, start_link, [RegName, Config]},
+          start    => {?MODULE, start_link, [RegName, Config1]},
           restart  => temporary,
-          shutdown => 2000,
+          shutdown => infinity,
           type     => worker,
           modules  => [?MODULE]},
     case supervisor:start_child(opentelemetry_experimental_sup, ChildSpec) of
         {ok, _Pid} ->
             %% ok = logger_handler_watcher:register_handler(Name,Pid),
             %% OlpOpts = logger_olp:get_opts(Olp),
-            {ok, Config#{regname => RegName}};
+            {ok, Config1};
         {error, {Reason, Ch}} when is_tuple(Ch), element(1, Ch) == child ->
             {error, Reason};
         {error, _Reason}=Error ->
@@ -129,8 +133,9 @@ force_flush(HandlerId, Timeout) ->
       NewConfig :: config(),
       Config :: config(),
       Reason :: term().
-changing_config(SetOrUpdate, OldConfig, NewConfig=#{regname := Id}) ->
-    gen_statem:call(Id, {changing_config, SetOrUpdate, OldConfig, NewConfig}).
+changing_config(_SetOrUpdate, #{regname := Id, queue_counts := QueueCounts}, NewConfig) ->
+    gen_statem:call(Id, {changing_config, NewConfig#{regname => Id,
+                                                     queue_counts => QueueCounts}}).
 
 %%%-----------------------------------------------------------------
 %%% Handler being removed
@@ -144,7 +149,9 @@ removing_handler(#{regname := Id}) ->
 -spec log(LogEvent, Config) -> ok when
       LogEvent :: logger:log_event(),
       Config :: config().
-log(LogEvent=#{meta := Metadata}, _Config=#{regname := Id}) ->
+log(#{meta := #{domain := [?MODULE]}}, _Config) ->
+    ok;
+log(LogEvent=#{meta := Metadata}, Config=#{regname := Id, queue_counts := QueueCounts}) ->
     Scope = case LogEvent of
                 #{meta := #{otel_scope := Scope0=#instrumentation_scope{}}} ->
                     Scope0;
@@ -154,8 +161,13 @@ log(LogEvent=#{meta := Metadata}, _Config=#{regname := Id}) ->
                     opentelemetry:instrumentation_scope(<<>>, <<>>, <<>>)
             end,
 
-    gen_statem:cast(Id, {log, Scope,
-                         LogEvent#{meta => observed_time(Metadata)}}).
+    case atomics:add_get(QueueCounts, ?QUEUED, 1) > maps:get(max_queue_size, Config, ?DEFAULT_MAX_QUEUE_SIZE) of
+        true ->
+            atomics:sub(QueueCounts, ?QUEUED, 1),
+            atomics:add(QueueCounts, ?DROPPED, 1);
+        false ->
+            gen_statem:cast(Id, {log, Scope, LogEvent#{meta => observed_time(Metadata)}})
+    end.
 
 %% Callers may set `otel_observed_time' themselves, as Unix time in nanoseconds.
 observed_time(Metadata=#{otel_observed_time := _}) ->
@@ -170,12 +182,11 @@ observed_time(Metadata) ->
 filter_config(Config=#{regname := Id}) ->
     gen_statem:call(Id, {filter_config, Config}).
 
-init([_RegName, Config]) ->
+init([_RegName, Config=#{queue_counts := QueueCounts}]) ->
     process_flag(trap_exit, true),
 
     Resource = otel_resource_detector:get_resource(),
 
-    SizeLimit = maps:get(max_queue_size, Config, ?DEFAULT_MAX_QUEUE_SIZE),
     ScheduledDelay = maps:get(scheduled_delay_ms, Config, ?DEFAULT_SCHEDULED_DELAY_MS),
 
     ExporterConfig = maps:get(exporter, Config, {opentelemetry_exporter, #{protocol => grpc}}),
@@ -183,10 +194,11 @@ init([_RegName, Config]) ->
     {ok, running, #data{exporter=undefined,
                         exporter_config=ExporterConfig,
                         resource=Resource,
+                        queue_counts=QueueCounts,
                         config=Config,
-                        max_queue_size=SizeLimit,
                         scheduled_delay_ms=ScheduledDelay,
-                        batch=#{}},
+                        batch=#{},
+                        batch_size=0},
      [{next_event, internal, init_exporter},
       {{timeout, export_logs}, ScheduledDelay, export_logs}]}.
 
@@ -197,75 +209,72 @@ handle_event(internal, init_exporter, _State, Data) ->
     {keep_state, with_exporter(Data)};
 handle_event({timeout, export_logs}, export_logs, _State, Data=#data{scheduled_delay_ms=SendInterval}) ->
     {keep_state, export_batch(Data), [{{timeout, export_logs}, SendInterval, export_logs}]};
-handle_event({call, From}, {changing_config, _SetOrUpdate, _OldConfig, NewConfig}, _State, Data) ->
-    {keep_state, Data#data{config=NewConfig}, [{reply, From, NewConfig}]};
+handle_event({call, From}, {changing_config, NewConfig}, _State, Data) ->
+    {keep_state, Data#data{config=NewConfig}, [{reply, From, {ok, NewConfig}}]};
 handle_event({call, From}, {filter_config, Config}, _State, Data) ->
     {keep_state, Data, [{reply, From, Config}]};
 handle_event({call, From}, force_flush, _State, Data) ->
     {keep_state, export_batch(Data), [{reply, From, ok}]};
 handle_event({call, _From}, _Msg, _State, _Data) ->
     keep_state_and_data;
-handle_event(cast, {log, _Scope, _LogEvent}, _State, Data=#data{queued=Queued,
-                                                                max_queue_size=MaxQueueSize,
-                                                                dropped=Dropped})
-  when Queued >= MaxQueueSize ->
-    {keep_state, Data#data{dropped=Dropped + 1}};
-handle_event(cast, {log, Scope, LogEvent}, _State, Data=#data{batch=Logs, queued=Queued}) ->
+handle_event(cast, {log, Scope, LogEvent}, _State, Data=#data{batch=Logs, batch_size=BatchSize}) ->
     {keep_state, Data#data{batch=maps:update_with(Scope, fun(V) ->
                                                                   [LogEvent | V]
                                                           end, [LogEvent], Logs),
-                           queued=Queued + 1}};
+                           batch_size=BatchSize + 1}};
 handle_event(_, _, _, _) ->
     keep_state_and_data.
 
 terminate(_Reason, _State, Data) ->
-    Unsent=#data{exporter=Exporter, queued=Queued} = export_batch(Data),
-    _ = report_dropped(Unsent#data{dropped=Queued}),
+    #data{exporter=Exporter, queue_counts=QueueCounts} = export_batch(Data),
     _ = otel_exporter:shutdown(Exporter),
-    ok.
+    atomics:add(QueueCounts, ?DROPPED, atomics:exchange(QueueCounts, ?QUEUED, 0)),
+    report_dropped(QueueCounts).
 
 %%
 
-%% A batch that fails with a retryable error stays queued for the next export.
-export_batch(Data=#data{batch=Batch}) when map_size(Batch) =:= 0 ->
+export_batch(Data=#data{batch_size=0, queue_counts=QueueCounts}) ->
+    report_dropped(QueueCounts),
     Data;
 export_batch(Data0) ->
     Data=#data{exporter=Exporter,
                resource=Resource,
+               queue_counts=QueueCounts,
                config=Config,
                batch=Batch,
-               queued=Queued,
-               dropped=Dropped} = with_exporter(Data0),
+               batch_size=BatchSize} = with_exporter(Data0),
     case export(Exporter, Resource, Batch, Config) of
         ok ->
-            report_dropped(Data#data{batch=#{}, queued=0});
-        failed_retryable ->
-            report_dropped(Data);
-        failed_not_retryable ->
-            report_dropped(Data#data{batch=#{}, queued=0, dropped=Dropped + Queued})
-    end.
+            ok;
+        failed ->
+            atomics:add(QueueCounts, ?DROPPED, BatchSize)
+    end,
+    atomics:sub(QueueCounts, ?QUEUED, BatchSize),
+    report_dropped(QueueCounts),
+    Data#data{batch=#{}, batch_size=0}.
 
 with_exporter(Data=#data{exporter=undefined, exporter_config=ExporterConfig}) ->
     Data#data{exporter=otel_exporter:init(ExporterConfig)};
 with_exporter(Data) ->
     Data.
 
-report_dropped(Data=#data{dropped=0}) ->
-    Data;
-report_dropped(Data=#data{dropped=Dropped}) ->
-    ?LOG_WARNING("OpenTelemetry log handler dropped ~b log records", [Dropped]),
-    Data#data{dropped=0}.
+report_dropped(QueueCounts) ->
+    case atomics:exchange(QueueCounts, ?DROPPED, 0) of
+        0 ->
+            ok;
+        Dropped ->
+            ?LOG_WARNING("OpenTelemetry log handler dropped ~b log records", [Dropped],
+                         #{domain => [?MODULE]})
+    end.
 
 export(undefined, _, _, _) ->
-    failed_retryable;
+    failed;
 export(Exporter, Resource, Batch, Config) ->
     try otel_exporter_logs:export(Exporter, {Batch, Config}, Resource) of
         Result when Result =:= ok; Result =:= success ->
             ok;
-        failed_retryable ->
-            failed_retryable;
         _ ->
-            failed_not_retryable
+            failed
     catch
         Kind:Reason:StackTrace ->
             ?LOG_WARNING(#{source => exporter,
@@ -274,7 +283,7 @@ export(Exporter, Resource, Batch, Config) ->
                            reason => Reason,
                            exporter => Exporter,
                            stacktrace => StackTrace}, #{report_cb => fun ?MODULE:report_cb/1}),
-            failed_not_retryable
+            failed
     end.
 
 %% logger format functions

@@ -8,13 +8,18 @@
 -eqwalizer({nowarn_function, force_flush_with_empty_batch/1}).
 -eqwalizer({nowarn_function, logged_and_observed_time/1}).
 -eqwalizer({nowarn_function, caller_observed_time_is_kept/1}).
--eqwalizer({nowarn_function, failed_exports_keep_or_drop_the_batch/1}).
+-eqwalizer({nowarn_function, failed_exports_are_dropped_and_reported/1}).
 -eqwalizer({nowarn_function, full_queue_drops_and_reports/1}).
+-eqwalizer({nowarn_function, queue_limit_holds_while_an_export_is_blocked/1}).
 -eqwalizer({nowarn_function, removing_the_handler_exports_the_batch/1}).
 -eqwalizer({nowarn_function, a_removed_handler_can_be_added_again/1}).
 -eqwalizer({nowarn_function, removing_the_handler_shuts_the_exporter_down/1}).
--eqwalizer({nowarn_function, logs_wait_for_the_exporter_to_start/1}).
+-eqwalizer({nowarn_function, logs_without_an_exporter_are_reported_once/1}).
 -eqwalizer({nowarn_function, logs_left_unsent_at_removal_are_reported/1}).
+-eqwalizer({nowarn_function, logs_sent_during_removal_are_reported/1}).
+-eqwalizer({nowarn_function, supervisor_shutdown_waits_for_the_final_export/1}).
+-eqwalizer({nowarn_function, handler_config_can_be_updated/1}).
+-eqwalizer({nowarn_function, init_per_suite/1}).
 
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("common_test/include/ct.hrl").
@@ -26,21 +31,35 @@ all() ->
      force_flush_unknown_handler,
      logged_and_observed_time,
      caller_observed_time_is_kept,
-     failed_exports_keep_or_drop_the_batch,
+     failed_exports_are_dropped_and_reported,
      full_queue_drops_and_reports,
+     queue_limit_holds_while_an_export_is_blocked,
      removing_the_handler_exports_the_batch,
      a_removed_handler_can_be_added_again,
      removing_the_handler_shuts_the_exporter_down,
-     logs_wait_for_the_exporter_to_start,
-     logs_left_unsent_at_removal_are_reported].
+     logs_without_an_exporter_are_reported_once,
+     logs_left_unsent_at_removal_are_reported,
+     logs_sent_during_removal_are_reported,
+     supervisor_shutdown_waits_for_the_final_export,
+     handler_config_can_be_updated].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
     OldPrimary = logger:get_primary_config(),
     ok = logger:update_primary_config(#{level => info}),
+    ok = logger:add_handler(drop_reports, ?MODULE, #{level => warning,
+                                                     config => #{test_pid => self()}}),
     [{old_primary, OldPrimary} | Config].
 
+init_per_testcase(_TestCase, Config) ->
+    ok = logger:update_handler_config(drop_reports, config, #{test_pid => self()}),
+    Config.
+
+end_per_testcase(_TestCase, _Config) ->
+    flush_drop_reports().
+
 end_per_suite(Config) ->
+    ok = logger:remove_handler(drop_reports),
     ok = logger:set_primary_config(?config(old_primary, Config)),
     _ = application:stop(opentelemetry_experimental),
     ok.
@@ -187,10 +206,9 @@ flush() ->
         0 -> ok
     end.
 
-%% A batch whose export fails with a retryable error is exported again with
-%% the logs that arrived since; one that fails otherwise is dropped and the
-%% drop is logged.
-failed_exports_keep_or_drop_the_batch(_Config) ->
+%% A failed export is dropped, not retried, and the drop is reported to the
+%% other handlers but not exported by this one.
+failed_exports_are_dropped_and_reported(_Config) ->
     HandlerId = ?FUNCTION_NAME,
     ok = logger:add_handler(HandlerId, otel_log_handler,
                             #{level => warning,
@@ -199,11 +217,12 @@ failed_exports_keep_or_drop_the_batch(_Config) ->
     try
         logger:log(warning, <<"first">>),
         ?assertEqual([<<"first">>], export_replying(failed_retryable)),
+        ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
         logger:log(warning, <<"second">>),
-        ?assertEqual([<<"first">>, <<"second">>], export_replying(ok)),
+        ?assertEqual([<<"second">>], export_replying(failed_not_retryable)),
+        ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
         logger:log(warning, <<"third">>),
-        ?assertEqual([<<"third">>], export_replying(failed_not_retryable)),
-        ?assertEqual([<<"OpenTelemetry log handler dropped 1 log records">>], export_replying(ok))
+        ?assertEqual([<<"third">>], export_replying(ok))
     after
         _ = logger:remove_handler(HandlerId)
     end.
@@ -218,7 +237,35 @@ full_queue_drops_and_reports(_Config) ->
     try
         [logger:log(warning, Body) || Body <- [<<"1">>, <<"2">>, <<"3">>, <<"4">>]],
         ?assertEqual([<<"1">>, <<"2">>], export_replying(ok)),
-        ?assertEqual([<<"OpenTelemetry log handler dropped 2 log records">>], export_replying(ok))
+        ?assertEqual(<<"OpenTelemetry log handler dropped 2 log records">>, drop_report())
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+%% Logs sent while an export is running count against max_queue_size before
+%% they reach the handler's mailbox.
+queue_limit_holds_while_an_export_is_blocked(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => warning,
+                              exporter => {?MODULE, {replies, self()}},
+                              max_queue_size => 2,
+                              scheduled_delay_ms => 100}),
+    try
+        logger:log(warning, <<"1">>),
+        receive
+            {export, Exporter, {Batch, _}} ->
+                [[#{msg := {string, <<"1">>}}]] = maps:values(Batch),
+                [logger:log(warning, Body) || Body <- [<<"2">>, <<"3">>, <<"4">>, <<"5">>]],
+                {message_queue_len, 1} =
+                    process_info(whereis(otel_log_handler_queue_limit_holds_while_an_export_is_blocked),
+                                 message_queue_len),
+                Exporter ! {export_result, ok}
+        after
+            5000 -> ct:fail(no_export)
+        end,
+        ?assertEqual(<<"OpenTelemetry log handler dropped 3 log records">>, drop_report()),
+        ?assertEqual([<<"2">>], export_replying(ok))
     after
         _ = logger:remove_handler(HandlerId)
     end.
@@ -253,18 +300,21 @@ removing_the_handler_shuts_the_exporter_down(_Config) ->
         0 -> ct:fail(exporter_not_shut_down)
     end.
 
-logs_wait_for_the_exporter_to_start(_Config) ->
+%% The drop report is not itself queued, so it is not reported as a drop.
+logs_without_an_exporter_are_reported_once(_Config) ->
     HandlerId = ?FUNCTION_NAME,
     ok = logger:add_handler(HandlerId, otel_log_handler,
                             #{level => warning,
-                              exporter => {?MODULE, {starts, self()}},
-                              scheduled_delay_ms => 100}),
+                              exporter => none,
+                              scheduled_delay_ms => 50}),
     try
-        logger:log(warning, <<"before the exporter started">>),
-        ok = start_replying(ignore),
-        ok = start_replying(ignore),
-        ok = start_replying({ok, {replies, self()}}),
-        ?assertEqual([<<"before the exporter started">>], export_replying(ok))
+        logger:log(warning, <<"no exporter">>),
+        ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
+        receive
+            {drop_report, Msg} -> ct:fail({reported_again, Msg})
+        after
+            500 -> ok
+        end
     after
         _ = logger:remove_handler(HandlerId)
     end.
@@ -275,33 +325,94 @@ logs_left_unsent_at_removal_are_reported(_Config) ->
                             #{level => warning,
                               exporter => {?MODULE, {replies, self()}},
                               scheduled_delay_ms => 60000}),
-    try
-        logger:log(warning, <<"never sent">>),
-        ok = logger:add_handler(warnings, ?MODULE, #{level => warning, config => #{test_pid => self()}}),
-        Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
-        ?assertEqual([<<"never sent">>], export_replying(failed_retryable)),
-        receive
-            {logged, Msg} ->
-                ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, body(Msg))
-        after
-            5000 -> ct:fail(unsent_logs_not_reported)
-        end,
-        unlink(Remover)
+    logger:log(warning, <<"never sent">>),
+    Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
+    ?assertEqual([<<"never sent">>], export_replying(failed_retryable)),
+    ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
+    unlink(Remover).
+
+logs_sent_during_removal_are_reported(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => warning,
+                              exporter => {?MODULE, {replies, self()}},
+                              scheduled_delay_ms => 60000}),
+    logger:log(warning, <<"buffered">>),
+    Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
+    receive
+        {export, Exporter, _} ->
+            logger:log(warning, <<"sent during removal">>),
+            Exporter ! {export_result, ok}
     after
-        _ = logger:remove_handler(warnings)
+        5000 -> ct:fail(no_export)
+    end,
+    ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
+    unlink(Remover).
+
+supervisor_shutdown_waits_for_the_final_export(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => warning,
+                              exporter => {?MODULE, {replies, self()}},
+                              scheduled_delay_ms => 60000}),
+    try
+        logger:log(warning, <<"buffered">>),
+        Test = self(),
+        spawn_link(fun() ->
+                           Test ! {terminated, supervisor:terminate_child(opentelemetry_experimental_sup, HandlerId)}
+                   end),
+        receive
+            {export, Exporter, _} ->
+                timer:sleep(3000),
+                Exporter ! {export_result, failed_retryable}
+        after
+            5000 -> ct:fail(no_export)
+        end,
+        ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report()),
+        receive
+            {terminated, Result} -> ?assertEqual(ok, Result)
+        after
+            5000 -> ct:fail(not_terminated)
+        end
+    after
+        _ = logger:remove_handler(HandlerId)
     end.
 
-%% --- logger handler that forwards warnings to the test process ---
-log(#{msg := Msg}, #{config := #{test_pid := Pid}}) ->
-    Pid ! {logged, Msg}.
-
-start_replying(Result) ->
-    receive
-        {start, Exporter} ->
-            Exporter ! {start_result, Result},
-            ok
+handler_config_can_be_updated(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => info,
+                              exporter => {?MODULE, {replies, self()}},
+                              scheduled_delay_ms => 100}),
+    try
+        ok = logger:update_handler_config(HandlerId, max_queue_size, 1),
+        ok = logger:set_handler_config(HandlerId, level, warning),
+        {ok, #{level := warning, max_queue_size := 1}} = logger:get_handler_config(HandlerId),
+        [logger:log(warning, Body) || Body <- [<<"1">>, <<"2">>]],
+        ?assertEqual([<<"1">>], export_replying(ok)),
+        ?assertEqual(<<"OpenTelemetry log handler dropped 1 log records">>, drop_report())
     after
-        5000 -> ct:fail(no_exporter_start)
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+%% --- logger handler that forwards the log handler's drop reports to the test process ---
+log(#{msg := Msg, meta := #{domain := [otel_log_handler]}}, #{config := #{test_pid := Pid}}) ->
+    Pid ! {drop_report, body(Msg)};
+log(_LogEvent, _Config) ->
+    ok.
+
+drop_report() ->
+    receive
+        {drop_report, Msg} -> Msg
+    after
+        5000 -> ct:fail(no_drop_report)
+    end.
+
+flush_drop_reports() ->
+    receive
+        {drop_report, _} -> flush_drop_reports()
+    after
+        0 -> ok
     end.
 
 export_replying(Result) ->
@@ -325,12 +436,7 @@ init({logs, Pid}) ->
 init({replies, Pid}) ->
     {ok, {replies, Pid}};
 init({shutdowns, Pid}) ->
-    {ok, {shutdowns, Pid}};
-init({starts, Pid}) ->
-    Pid ! {start, self()},
-    receive
-        {start_result, Result} -> Result
-    end.
+    {ok, {shutdowns, Pid}}.
 
 export(Logs, _Resource, {replies, Pid}) ->
     Pid ! {export, self(), Logs},
