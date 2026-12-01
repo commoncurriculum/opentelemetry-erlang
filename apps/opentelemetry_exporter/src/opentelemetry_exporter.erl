@@ -43,6 +43,7 @@
 %%   </li>
 %%   <li>
 %%     `otlp_compression': Compression type to use, supported values: `gzip'. Defaults to no compression.
+%%     `otlp_timeout' and `otlp_traces_timeout': Milliseconds each export may take, or `infinity'. Defaults to 10000.
 %%   </li>
 %%   <li>
 %%     `otlp_traces_compression': Compression type to use for exporting traces, supported values: `gzip'. Defaults to no compression.
@@ -60,6 +61,7 @@
 %%   <li>`OTEL_EXPORTER_OTLP_PROTOCOL': The transport protocol to use, supported values: `grpc' and `http_protobuf'. Defaults to `http_protobuf'.</li>
 %%   <li>`OTEL_EXPORTER_OTLP_TRACES_PROTOCOL': The transport protocol to use for exporting traces, supported values: `grpc' and `http_protobuf'. Defaults to `http_protobuf'.</li>
 %%   <li>`OTEL_EXPORTER_OTLP_COMPRESSION': Compression to use, supported value: gzip. Defaults to no compression.</li>
+%%   <li>`OTEL_EXPORTER_OTLP_TIMEOUT' and `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT': Milliseconds each export may take. Defaults to 10000.</li>
 %%   <li>`OTEL_EXPORTER_OTLP_TRACES_COMPRESSION': Compression to use when exporting traces, supported value: gzip. Defaults to no compression.</li>
 %% </ul>
 %%
@@ -70,6 +72,7 @@
 %%   <li>`headers': List of additional headers to add to export requests.</li>
 %%   <li>`protocol': The transport protocol to use, supported values: `grpc' and `http_protobuf'. Defaults to `http_protobuf'.</li>
 %%   <li>`compression': Compression to use, supported value: `gzip'. Defaults to no compression.</li>
+%%   <li>`timeout': Milliseconds each export may take, or `infinity'. Defaults to 10000.</li>
 %%   <li>`ssl_options': a list of SSL options.  See Erlang's <a href='https://www.erlang.org/doc/man/ssl.html#TLS/DTLS%20OPTION%20DESCRIPTIONS%20-%20CLIENT'>SSL docs</a> for what options are available.</li>
 %% </ul>
 %%

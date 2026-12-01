@@ -234,7 +234,7 @@ init([_RegName, Config=#{queue_counts := QueueCounts}]) ->
 
     ScheduledDelay = maps:get(scheduled_delay_ms, Config, ?DEFAULT_SCHEDULED_DELAY_MS),
 
-    ExporterConfig = maps:get(exporter, Config, {otel_exporter_logs_otlp, #{protocol => grpc}}),
+    ExporterConfig = maps:get(exporter, Config, {otel_exporter_logs_otlp, #{}}),
 
     {ok, running, #data{exporter=undefined,
                         exporter_config=ExporterConfig,

@@ -48,6 +48,7 @@ all() ->
      a_failed_exporter_init_leaves_no_httpc_profile,
      a_grpc_exporter_shutdown_stops_its_channel_and_spares_its_owner,
      the_default_exporter_exports_logs,
+     a_new_grpc_exporter_exports_at_once,
      restarted_exporters_reuse_their_httpc_profile_names,
      the_logs_protocol_variable_is_read].
 
@@ -703,15 +704,28 @@ a_grpc_exporter_shutdown_stops_its_channel_and_spares_its_owner(_Config) ->
     ?assertEqual(ok, otel_exporter_logs_otlp:shutdown(Exporter)),
     receive {'DOWN', Ref, process, Channel, _} -> ok after 5000 -> ct:fail(channel_still_running) end.
 
-%% Needs the collector from docker compose listening for gRPC on localhost:4317. Each round flushes
-%% right after the handler starts, when its gRPC channel has only just been created.
+%% Needs the collector from docker compose on localhost:4317 (gRPC) and 4318 (HTTP).
 the_default_exporter_exports_logs(_Config) ->
+    exports_without_drops(#{level => warning}),
+    os:putenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),
+    try
+        exports_without_drops(#{level => warning})
+    after
+        os:unsetenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    end.
+
+%% Each round flushes right after the handler starts, when its gRPC channel has only just been created.
+a_new_grpc_exporter_exports_at_once(_Config) ->
+    exports_without_drops(#{level => warning,
+                            exporter => {otel_exporter_logs_otlp, #{protocol => grpc}}}).
+
+exports_without_drops(HandlerConfig) ->
     HandlerId = ?FUNCTION_NAME,
     lists:foreach(
       fun(_) ->
-              ok = add_handler(HandlerId, #{level => warning}),
+              ok = add_handler(HandlerId, HandlerConfig),
               try
-                  emit(warning, <<"to the default exporter">>),
+                  emit(warning, <<"to the collector">>),
                   ok = otel_log_handler:force_flush(HandlerId)
               after
                   ok = logger:remove_handler(HandlerId)
