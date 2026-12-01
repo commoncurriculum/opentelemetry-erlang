@@ -47,7 +47,9 @@ all() ->
      exporters_in_one_process_keep_their_own_httpc_profiles,
      a_failed_exporter_init_leaves_no_httpc_profile,
      a_grpc_exporter_shutdown_stops_its_channel_and_spares_its_owner,
-     the_default_exporter_exports_logs].
+     the_default_exporter_exports_logs,
+     restarted_exporters_reuse_their_httpc_profile_names,
+     the_logs_protocol_variable_is_read].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -716,6 +718,28 @@ the_default_exporter_exports_logs(_Config) ->
               end
       end, lists:seq(1, 20)),
     receive {drop_report, Dropped} -> ct:fail({dropped, Dropped}) after 1000 -> ok end.
+
+restarted_exporters_reuse_their_httpc_profile_names(_Config) ->
+    Opts = #{protocol => http_protobuf, endpoints => ["http://localhost:4318"]},
+    Restart = fun() ->
+                      {ok, Exporter} = otel_exporter_logs_otlp:init(Opts),
+                      ok = otel_exporter_logs_otlp:shutdown(Exporter),
+                      undefined = otel_exporter:init({otel_exporter_logs_otlp,
+                                                      Opts#{httpc_options => [{max_sessions, bad}]}})
+              end,
+    Restart(),
+    Atoms = erlang:system_info(atom_count),
+    [Restart() || _ <- lists:seq(1, 50)],
+    ?assertEqual(Atoms, erlang:system_info(atom_count)).
+
+the_logs_protocol_variable_is_read(_Config) ->
+    os:putenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "grpc"),
+    try
+        {ok, Exporter} = otel_exporter_logs_otlp:init(#{}),
+        ok = otel_exporter_logs_otlp:shutdown(Exporter)
+    after
+        os:unsetenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL")
+    end.
 
 bodies(Logs) ->
     {Batch, _HandlerConfig} = Logs,

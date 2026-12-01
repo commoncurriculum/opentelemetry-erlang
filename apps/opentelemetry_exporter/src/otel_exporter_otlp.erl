@@ -160,10 +160,8 @@ init(Opts) ->
                         protocol => HttpProtocol}}
     end.
 
-%% Each exporter gets its own httpc profile, so shutting one down never stops another's.
 start_httpc(Opts) ->
-    HttpcProfile = list_to_atom(lists:concat([?MODULE, "_", erlang:pid_to_list(self()), "_",
-                                              erlang:unique_integer([positive])])),
+    HttpcProfile = free_httpc_profile(0),
     %% by default use inet6fb4 which will try ipv6 and then fallback to ipv4 if it fails
     HttpcOptions0 = lists:usort(maps:get(httpc_options, Opts, [])),
     HttpcOptions = case lists:keymember(ipfamily, 1, HttpcOptions0) of
@@ -177,6 +175,15 @@ start_httpc(Opts) ->
         Error ->
             _ = inets:stop(httpc, HttpcProfile),
             erlang:error(Error)
+    end.
+
+%% Each exporter gets its own httpc profile, so shutting one down never stops another's. Profiles are
+%% named by owning process and the lowest free slot, so restarting exporters reuses the same atoms.
+free_httpc_profile(Slot) ->
+    HttpcProfile = list_to_atom(lists:concat([?MODULE, "_", erlang:pid_to_list(self()), "_", Slot])),
+    case lists:member({httpc, HttpcProfile}, inets:services()) of
+        true -> free_httpc_profile(Slot + 1);
+        false -> HttpcProfile
     end.
 
 %% @doc Stop the gRPC channel or httpc profile that `init/1' started.

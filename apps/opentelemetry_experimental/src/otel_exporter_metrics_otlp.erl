@@ -238,7 +238,7 @@ config_mapping() ->
      {"OTEL_EXPORTER_OTLP_METRICS_HEADERS", otlp_metrics_headers, key_value_list},
 
      {"OTEL_EXPORTER_OTLP_PROTOCOL", otlp_protocol, otlp_protocol},
-     {"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", exporter_otlp_metrics_protocol, otlp_protocol},
+     {"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", otlp_metrics_protocol, otlp_protocol},
 
      {"OTEL_EXPORTER_OTLP_COMPRESSION", otlp_compression, existing_atom},
      {"OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", otlp_metrics_compression, existing_atom},
