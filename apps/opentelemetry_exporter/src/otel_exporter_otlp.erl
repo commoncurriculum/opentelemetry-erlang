@@ -19,6 +19,7 @@
 -module(otel_exporter_otlp).
 
 -export([init/1,
+         shutdown/3,
          export_http/6,
          export_http/7,
          export_grpc/5,
@@ -115,7 +116,9 @@ init(Opts) ->
     case maps:get(protocol, Opts, http_protobuf) of
         grpc ->
             Endpoints = endpoints_with_timeout(Opts, SSLOptions),
-            ChannelOpts = maps:get(channel_opts, Opts, #{}),
+            %% Without `sync_start' the channel has no subchannels until just after start_link
+            %% returns, and an export in that window fails with `no_endpoints'.
+            ChannelOpts = maps:merge(#{sync_start => true}, maps:get(channel_opts, Opts, #{})),
             UpdatedChannelOpts = case Compression of
                                    undefined -> ChannelOpts;
                                    Encoding -> maps:put(encoding, Encoding, ChannelOpts)
@@ -175,6 +178,25 @@ start_httpc(Opts) ->
             _ = inets:stop(httpc, HttpcProfile),
             erlang:error(Error)
     end.
+
+%% @doc Stop the gRPC channel or httpc profile that `init/1' started.
+-spec shutdown(term(), pid() | undefined, atom() | undefined) -> ok.
+shutdown(_Channel, undefined, undefined) ->
+    ok;
+shutdown(_Channel, undefined, HttpcProfile) ->
+    _ = inets:stop(httpc, HttpcProfile),
+    ok;
+shutdown(Channel, ChannelPid, _HttpcProfile) ->
+    %% grpcbox stops a channel by name, and its `{shutdown, force_delete}' exit would take a linked
+    %% owner that does not trap exits down with it.
+    unlink(ChannelPid),
+    try
+        grpcbox_channel:stop(Channel)
+    catch
+        exit:noproc ->
+            ok
+    end,
+    ok.
 
 %% The arities without a timeout are what opentelemetry_experimental 0.6.0 calls.
 export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->

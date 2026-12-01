@@ -45,7 +45,9 @@ all() ->
      the_exporter_cannot_be_changed,
      removing_an_http_handler_stops_its_httpc_profile,
      exporters_in_one_process_keep_their_own_httpc_profiles,
-     a_failed_exporter_init_leaves_no_httpc_profile].
+     a_failed_exporter_init_leaves_no_httpc_profile,
+     a_grpc_exporter_shutdown_stops_its_channel_and_spares_its_owner,
+     the_default_exporter_exports_logs].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -688,6 +690,32 @@ a_failed_exporter_init_leaves_no_httpc_profile(_Config) ->
                                            endpoints => ["htp://localhost:4318"]}},
     ?assertEqual(undefined, otel_exporter:init(Exporter)),
     ?assertEqual([], HttpcProfiles() -- Before).
+
+a_grpc_exporter_shutdown_stops_its_channel_and_spares_its_owner(_Config) ->
+    {links, Before} = process_info(self(), links),
+    {ok, Exporter} = otel_exporter_logs_otlp:init(#{protocol => grpc,
+                                                    endpoints => ["http://localhost:4317"]}),
+    {links, After} = process_info(self(), links),
+    [Channel] = After -- Before,
+    Ref = monitor(process, Channel),
+    ?assertEqual(ok, otel_exporter_logs_otlp:shutdown(Exporter)),
+    receive {'DOWN', Ref, process, Channel, _} -> ok after 5000 -> ct:fail(channel_still_running) end.
+
+%% Needs the collector from docker compose listening for gRPC on localhost:4317. Each round flushes
+%% right after the handler starts, when its gRPC channel has only just been created.
+the_default_exporter_exports_logs(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    lists:foreach(
+      fun(_) ->
+              ok = add_handler(HandlerId, #{level => warning}),
+              try
+                  emit(warning, <<"to the default exporter">>),
+                  ok = otel_log_handler:force_flush(HandlerId)
+              after
+                  ok = logger:remove_handler(HandlerId)
+              end
+      end, lists:seq(1, 20)),
+    receive {drop_report, Dropped} -> ct:fail({dropped, Dropped}) after 1000 -> ok end.
 
 bodies(Logs) ->
     {Batch, _HandlerConfig} = Logs,

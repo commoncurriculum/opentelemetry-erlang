@@ -203,14 +203,8 @@ export(_Metrics, _Resource, _State) ->
     {error, unimplemented}.
 
 %% @doc Shutdown the exporter.
-shutdown(#state{channel_pid=undefined, httpc_profile=undefined}) ->
-    ok;
-shutdown(#state{channel_pid=undefined, httpc_profile=HttpcProfile}) ->
-    _ = inets:stop(httpc, HttpcProfile),
-    ok;
-shutdown(#state{channel_pid=Pid}) ->
-    _ = grpcbox_channel:stop(Pid),
-    ok.
+shutdown(#state{channel=Channel, channel_pid=ChannelPid, httpc_profile=HttpcProfile}) ->
+    otel_exporter_otlp:shutdown(Channel, ChannelPid, HttpcProfile).
 
 %%
 
