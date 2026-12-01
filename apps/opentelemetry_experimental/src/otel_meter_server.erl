@@ -272,10 +272,16 @@ handle_call({add_view, Name, Criteria, Config}, _From, State=#state{views=Views,
                                                                     streams_tab=StreamsTab,
                                                                     readers=Readers}) ->
     add_view_(Name, Criteria, Config, InstrumentsTab, CallbacksTab, StreamsTab, Readers, Views, State);
-handle_call(force_flush, _From, State=#state{readers=Readers}) ->
-    %% for force_flush do a sync collection of each reader so it blocks until complete
-    [otel_metric_reader:call_collect(Pid) || #reader{pid=Pid} <- Readers],
-    {reply, ok, State}.
+handle_call(force_flush, From, State=#state{readers=Readers}) ->
+    %% Exports can outlast any call timeout, so they run outside the server, which stays free
+    %% for instruments and views to be added meanwhile.
+    ReaderPids = [Pid || #reader{pid=Pid} <- Readers],
+    _ = spawn(fun() ->
+                      [try otel_metric_reader:call_collect(Pid) catch exit:_ -> ok end
+                       || Pid <- ReaderPids],
+                      gen_server:reply(From, ok)
+              end),
+    {noreply, State}.
 
 handle_cast(_, State) ->
     {noreply, State}.

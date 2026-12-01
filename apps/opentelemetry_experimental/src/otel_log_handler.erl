@@ -85,8 +85,9 @@ adding_handler(#{id := Id,
     RegName = ?name_to_reg_name(Module, Id),
     Config1 = Config#{regname => RegName,
                       queue_counts => atomics:new(3, [])},
+    %% A removed handler's process may still be exporting when a handler with its id is added.
     ChildSpec =
-        #{id       => Id,
+        #{id       => {Id, make_ref()},
           start    => {?MODULE, start_link, [RegName, Config1]},
           restart  => temporary,
           shutdown => infinity,
@@ -147,16 +148,13 @@ changing_config(_SetOrUpdate, #{regname := RegName, queue_counts := QueueCounts}
 %%% Handler being removed
 -spec removing_handler(Config) -> ok when
       Config :: config().
+%% logger_server waits for this to return before any other handler config call, so the process
+%% exports what it has after it returns: `close' queues behind every record already cast.
 removing_handler(#{regname := RegName, queue_counts := QueueCounts}) ->
-    atomics:put(QueueCounts, ?LIFECYCLE, ?CLOSING),
-    try
-        gen_statem:stop(RegName)
-    catch
-        exit:_ ->
-            ok
-    end,
-    atomics:put(QueueCounts, ?LIFECYCLE, ?CLOSED),
-    count_dropped(QueueCounts, atomics:exchange(QueueCounts, ?QUEUED, 0)).
+    _ = atomics:compare_exchange(QueueCounts, ?LIFECYCLE, ?OPEN, ?CLOSING),
+    gen_statem:cast(RegName, close),
+    try unregister(RegName) catch error:badarg -> ok end,
+    ok.
 
 %%%-----------------------------------------------------------------
 %%% Log a string or report
@@ -239,33 +237,26 @@ handle_event({call, From}, force_flush, _State, Data) ->
     {keep_state, export_batch(Data), [{reply, From, ok}]};
 handle_event({call, _From}, _Msg, _State, _Data) ->
     keep_state_and_data;
-handle_event(cast, {log, Scope, LogEvent}, _State, Data=#data{batch=Logs,
-                                                              batch_size=BatchSize,
-                                                              config=Config}) ->
-    Data1 = Data#data{batch=maps:update_with(Scope, fun(V) ->
-                                                            [LogEvent | V]
-                                                    end, [LogEvent], Logs),
-                      batch_size=BatchSize + 1},
-    case Data1#data.batch_size >= maps:get(max_export_batch_size, Config, ?DEFAULT_MAX_EXPORT_BATCH_SIZE) of
-        true ->
-            {keep_state, export_batch(Data1)};
-        false ->
-            {keep_state, Data1}
-    end;
+handle_event(cast, {log, Scope, LogEvent}, _State, Data) ->
+    {keep_state, add_log(Scope, LogEvent, Data)};
+handle_event(cast, close, _State, Data) ->
+    {stop, normal, Data};
 handle_event(_, _, _, _) ->
     keep_state_and_data.
 
-%% Stopped by anything but `removing_handler', the process removes its
-%% handler so logger stops sending it records nobody will export.
+%% Stopped by anything but `removing_handler', the process removes its handler so logger stops
+%% sending it records nobody will export. Once closing, logger sends no more, so the records
+%% already in the mailbox are exported; any cast after the drain is counted as dropped.
 terminate(_Reason, _State, Data=#data{queue_counts=QueueCounts, config=Config}) ->
-    case atomics:exchange(QueueCounts, ?LIFECYCLE, ?CLOSING) of
-        ?OPEN ->
+    case atomics:compare_exchange(QueueCounts, ?LIFECYCLE, ?OPEN, ?CLOSING) of
+        ok ->
             HandlerId = maps:get(id, Config),
             _ = spawn(fun() -> logger:remove_handler(HandlerId) end);
         _ ->
             ok
     end,
-    #data{exporter=Exporter} = export_batch(Data),
+    #data{exporter=Exporter} = export_batch(drain(Data)),
+    atomics:put(QueueCounts, ?LIFECYCLE, ?CLOSED),
     count_dropped(QueueCounts, atomics:exchange(QueueCounts, ?QUEUED, 0)),
     try
         otel_exporter:shutdown(Exporter)
@@ -275,6 +266,24 @@ terminate(_Reason, _State, Data=#data{queue_counts=QueueCounts, config=Config}) 
     end.
 
 %%
+
+drain(Data) ->
+    receive
+        {'$gen_cast', {log, Scope, LogEvent}} ->
+            drain(add_log(Scope, LogEvent, Data))
+    after 0 ->
+            Data
+    end.
+
+add_log(Scope, LogEvent, Data=#data{batch=Logs, batch_size=BatchSize, config=Config}) ->
+    Data1 = Data#data{batch=maps:update_with(Scope, fun(V) -> [LogEvent | V] end, [LogEvent], Logs),
+                      batch_size=BatchSize + 1},
+    case Data1#data.batch_size >= maps:get(max_export_batch_size, Config, ?DEFAULT_MAX_EXPORT_BATCH_SIZE) of
+        true ->
+            export_batch(Data1);
+        false ->
+            Data1
+    end.
 
 export_batch(Data=#data{batch_size=0, queue_counts=QueueCounts}) ->
     report_dropped(QueueCounts),

@@ -29,13 +29,13 @@ all() ->
      removing_the_handler_shuts_the_exporter_down,
      logs_without_an_exporter_are_reported_once,
      logs_left_unsent_at_removal_are_reported,
-     logs_sent_during_removal_are_reported,
      an_exporter_shutdown_crash_still_reports_drops,
      every_log_sent_while_the_handler_is_removed_is_accounted_for,
      supervisor_shutdown_waits_for_the_final_export,
-     a_stopped_handler_process_removes_its_handler,
      handler_config_can_be_updated,
-     logger_config_calls_do_not_wait_for_an_export].
+     logger_config_calls_do_not_wait_for_an_export,
+     removing_the_handler_does_not_wait_for_its_exports,
+     a_stopping_handler_process_does_not_block_logger_config_calls].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -308,7 +308,7 @@ removing_the_handler_shuts_the_exporter_down(_Config) ->
     receive
         exporter_shut_down -> ok
     after
-        0 -> ct:fail(exporter_not_shut_down)
+        5000 -> ct:fail(exporter_not_shut_down)
     end.
 
 %% The drop report is not itself queued, so it is not reported as a drop.
@@ -340,23 +340,6 @@ logs_left_unsent_at_removal_are_reported(_Config) ->
     ?assertEqual(1, drop_report()),
     unlink(Remover).
 
-logs_sent_during_removal_are_reported(_Config) ->
-    HandlerId = ?FUNCTION_NAME,
-    ok = add_handler(HandlerId, #{level => warning,
-                                  exporter => {?MODULE, {replies, self()}},
-                                  scheduled_delay_ms => 60000}),
-    emit(warning, <<"buffered">>),
-    Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
-    receive
-        {export, Exporter, _} ->
-            emit(warning, <<"sent during removal">>),
-            Exporter ! {export_result, ok}
-    after
-        5000 -> ct:fail(no_export)
-    end,
-    ?assertEqual(1, drop_report()),
-    unlink(Remover).
-
 an_exporter_shutdown_crash_still_reports_drops(_Config) ->
     HandlerId = ?FUNCTION_NAME,
     ok = add_handler(HandlerId, #{level => warning,
@@ -364,13 +347,7 @@ an_exporter_shutdown_crash_still_reports_drops(_Config) ->
                                   scheduled_delay_ms => 60000}),
     emit(warning, <<"buffered">>),
     Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
-    receive
-        {export, Exporter, _} ->
-            emit(warning, <<"sent during removal">>),
-            Exporter ! {export_result, ok}
-    after
-        5000 -> ct:fail(no_export)
-    end,
+    ?assertEqual([<<"buffered">>], export_replying(failed_retryable)),
     ?assertEqual(1, drop_report()),
     unlink(Remover).
 
@@ -389,11 +366,13 @@ removal_round(Round) ->
                      Seen),
     Loggers = [spawn_monitor(fun() -> log_until_stopped() end) || _ <- lists:seq(1, 8)],
     timer:sleep(20),
+    HandlerRef = monitor(process, handler_pid(HandlerId)),
     ok = logger:remove_handler(HandlerId),
     [begin
          Logger ! stop,
          receive {'DOWN', Ref, process, Logger, normal} -> ok end
      end || {Logger, Ref} <- Loggers],
+    receive {'DOWN', HandlerRef, process, _, _} -> ok end,
     ?assertEqual(atomics:get(Seen, 1), exported() + drops()).
 
 log_until_stopped() ->
@@ -427,7 +406,7 @@ supervisor_shutdown_waits_for_the_final_export(_Config) ->
         emit(warning, <<"buffered">>),
         Test = self(),
         spawn_link(fun() ->
-                           Test ! {terminated, supervisor:terminate_child(opentelemetry_experimental_sup, HandlerId)}
+                           Test ! {terminated, supervisor:terminate_child(opentelemetry_experimental_sup, child_id(HandlerId))}
                    end),
         receive
             {export, Exporter, _} ->
@@ -445,26 +424,6 @@ supervisor_shutdown_waits_for_the_final_export(_Config) ->
     after
         _ = logger:remove_handler(HandlerId)
     end.
-
-%% A handler whose process stopped for any reason but removal is removed, and
-%% records logged in the meantime are reported.
-a_stopped_handler_process_removes_its_handler(_Config) ->
-    HandlerId = ?FUNCTION_NAME,
-    ok = add_handler(HandlerId, #{level => warning,
-                                  exporter => {?MODULE, {replies, self()}},
-                                  scheduled_delay_ms => 60000}),
-    emit(warning, <<"buffered">>),
-    Terminator = spawn_link(fun() -> ok = supervisor:terminate_child(opentelemetry_experimental_sup, HandlerId) end),
-    receive
-        {export, Exporter, _} ->
-            emit(warning, <<"sent while the process stops">>),
-            Exporter ! {export_result, ok}
-    after
-        5000 -> ct:fail(no_export)
-    end,
-    ?assertEqual(1, drop_report()),
-    ok = wait_until_removed(HandlerId, 50),
-    unlink(Terminator).
 
 wait_until_removed(HandlerId, 0) ->
     ct:fail({still_installed, HandlerId});
@@ -518,7 +477,52 @@ logger_config_calls_do_not_wait_for_an_export(_Config) ->
         _ = logger:remove_handler(HandlerId)
     end.
 
+removing_the_handler_does_not_wait_for_its_exports(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 60000}),
+    emit(warning, <<"exported after removal">>),
+    {Micros, ok} = timer:tc(fun() -> logger:remove_handler(HandlerId) end),
+    ?assert(Micros < 1000000),
+    receive
+        {export, Exporter, _} ->
+            {ConfigMicros, ok} = timer:tc(fun() -> logger:update_handler_config(drop_reports, level, warning) end),
+            ?assert(ConfigMicros < 1000000),
+            ok = add_handler(HandlerId, #{level => warning, exporter => {?MODULE, {logs, self()}}}),
+            ok = logger:remove_handler(HandlerId),
+            Exporter ! {export_result, ok}
+    after
+        5000 -> ct:fail(no_export)
+    end.
+
+a_stopping_handler_process_does_not_block_logger_config_calls(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {replies, self()}},
+                                  scheduled_delay_ms => 60000}),
+    emit(warning, <<"exported while stopping">>),
+    Terminator = spawn_link(fun() -> ok = supervisor:terminate_child(opentelemetry_experimental_sup, child_id(HandlerId)) end),
+    receive
+        {export, Exporter, _} ->
+            ok = wait_until_removed(HandlerId, 50),
+            {Micros, ok} = timer:tc(fun() -> logger:update_handler_config(drop_reports, level, warning) end),
+            ?assert(Micros < 1000000),
+            Exporter ! {export_result, ok}
+    after
+        5000 -> ct:fail(no_export)
+    end,
+    unlink(Terminator).
+
 %% --- helpers ---
+
+handler_pid(HandlerId) ->
+    whereis(list_to_atom("otel_log_handler_" ++ atom_to_list(HandlerId))).
+
+child_id(HandlerId) ->
+    [Id] = [Id || {{Handler, _} = Id, _, _, _} <- supervisor:which_children(opentelemetry_experimental_sup),
+                  Handler =:= HandlerId],
+    Id.
 
 add_handler(HandlerId, Config) ->
     add_handler(HandlerId, Config, undefined).

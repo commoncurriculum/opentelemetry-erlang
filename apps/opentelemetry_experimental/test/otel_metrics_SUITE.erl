@@ -2396,7 +2396,9 @@ force_flush_outlasting_the_call_timeout(_Config) ->
     ok = otel_counter:add(otel_ctx:new(), Meter, slow_counter, 1, #{}),
     ?assertExit({timeout, _}, otel_meter_server:force_flush()),
     receive
-        {export, Exporter} -> Exporter ! export_result
+        {export, Exporter} ->
+            ?assertMatch(#instrument{}, otel_meter:create_counter(Meter, counter_added_during_export, #{})),
+            Exporter ! export_result
     after
         5000 -> ct:fail(no_export)
     end,
