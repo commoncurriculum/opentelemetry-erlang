@@ -12,6 +12,8 @@
 -eqwalizer({nowarn_function, full_queue_drops_and_reports/1}).
 -eqwalizer({nowarn_function, removing_the_handler_exports_the_batch/1}).
 -eqwalizer({nowarn_function, a_removed_handler_can_be_added_again/1}).
+-eqwalizer({nowarn_function, removing_the_handler_shuts_the_exporter_down/1}).
+-eqwalizer({nowarn_function, logs_wait_for_the_exporter_to_start/1}).
 
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("common_test/include/ct.hrl").
@@ -26,7 +28,9 @@ all() ->
      failed_exports_keep_or_drop_the_batch,
      full_queue_drops_and_reports,
      removing_the_handler_exports_the_batch,
-     a_removed_handler_can_be_added_again].
+     a_removed_handler_can_be_added_again,
+     removing_the_handler_shuts_the_exporter_down,
+     logs_wait_for_the_exporter_to_start].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -236,6 +240,42 @@ a_removed_handler_can_be_added_again(_Config) ->
     ok = logger:add_handler(HandlerId, otel_log_handler, HandlerConfig),
     ok = logger:remove_handler(HandlerId).
 
+removing_the_handler_shuts_the_exporter_down(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => info, exporter => {?MODULE, {shutdowns, self()}}}),
+    ok = logger:remove_handler(HandlerId),
+    receive
+        exporter_shut_down -> ok
+    after
+        0 -> ct:fail(exporter_not_shut_down)
+    end.
+
+logs_wait_for_the_exporter_to_start(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => warning,
+                              exporter => {?MODULE, {starts, self()}},
+                              scheduled_delay_ms => 100}),
+    try
+        logger:log(warning, <<"before the exporter started">>),
+        ok = start_replying(ignore),
+        ok = start_replying(ignore),
+        ok = start_replying({ok, {replies, self()}}),
+        ?assertEqual([<<"before the exporter started">>], export_replying(ok))
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+start_replying(Result) ->
+    receive
+        {start, Exporter} ->
+            Exporter ! {start_result, Result},
+            ok
+    after
+        5000 -> ct:fail(no_exporter_start)
+    end.
+
 export_replying(Result) ->
     receive
         {export, Exporter, {Batch, _HandlerConfig}} ->
@@ -255,7 +295,14 @@ body({Format, Args}) ->
 init({logs, Pid}) ->
     {ok, Pid};
 init({replies, Pid}) ->
-    {ok, {replies, Pid}}.
+    {ok, {replies, Pid}};
+init({shutdowns, Pid}) ->
+    {ok, {shutdowns, Pid}};
+init({starts, Pid}) ->
+    Pid ! {start, self()},
+    receive
+        {start_result, Result} -> Result
+    end.
 
 export(Logs, _Resource, {replies, Pid}) ->
     Pid ! {export, self(), Logs},
@@ -266,5 +313,8 @@ export(Logs, _Resource, Pid) ->
     Pid ! {logs, Logs},
     ok.
 
+shutdown({shutdowns, Pid}) ->
+    Pid ! exporter_shut_down,
+    ok;
 shutdown(_) ->
     ok.

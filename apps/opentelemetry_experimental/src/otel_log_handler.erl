@@ -199,8 +199,6 @@ handle_event({timeout, export_logs}, export_logs, _State, Data=#data{scheduled_d
     {keep_state, export_batch(Data), [{{timeout, export_logs}, SendInterval, export_logs}]};
 handle_event({call, From}, {changing_config, _SetOrUpdate, _OldConfig, NewConfig}, _State, Data) ->
     {keep_state, Data#data{config=NewConfig}, [{reply, From, NewConfig}]};
-handle_event({call, From}, {filter_handler, Config}, _State, Data) ->
-    {keep_state, Data, [{reply, From, Config}]};
 handle_event({call, From}, {filter_config, Config}, _State, Data) ->
     {keep_state, Data, [{reply, From, Config}]};
 handle_event({call, From}, force_flush, _State, Data) ->
@@ -221,7 +219,8 @@ handle_event(_, _, _, _) ->
     keep_state_and_data.
 
 terminate(_Reason, _State, Data) ->
-    _ = export_batch(Data),
+    #data{exporter=Exporter} = export_batch(Data),
+    _ = otel_exporter:shutdown(Exporter),
     ok.
 
 %%
@@ -246,7 +245,7 @@ export_batch(Data0) ->
     end.
 
 with_exporter(Data=#data{exporter=undefined, exporter_config=ExporterConfig}) ->
-    Data#data{exporter=init_exporter(ExporterConfig)};
+    Data#data{exporter=otel_exporter:init(ExporterConfig)};
 with_exporter(Data) ->
     Data.
 
@@ -256,16 +255,8 @@ report_dropped(Data=#data{dropped=Dropped}) ->
     ?LOG_WARNING("OpenTelemetry log handler dropped ~b log records", [Dropped]),
     Data#data{dropped=0}.
 
-init_exporter(ExporterConfig) ->
-    case otel_exporter:init(ExporterConfig) of
-        Exporter when Exporter =/= undefined andalso Exporter =/= none ->
-            Exporter;
-        _ ->
-            undefined
-    end.
-
 export(undefined, _, _, _) ->
-    ok;
+    failed_retryable;
 export(Exporter, Resource, Batch, Config) ->
     try otel_exporter_logs:export(Exporter, {Batch, Config}, Resource) of
         Result when Result =:= ok; Result =:= success ->
