@@ -146,28 +146,19 @@ code_attribute(_, _, Acc) ->
 %% in older versions of the API) but raw ids are also accepted in case
 %% the user set the metadata themselves.
 %% Decode both correlation ids together: either both are valid and the
-%% correlation fields are returned (flags added only when the
-%% metadata carried it), or all correlation fields are omitted.
+%% correlation fields are returned, or all correlation fields are omitted.
 correlation_fields(MetaTraceId, MetaSpanId, TraceFlagsHex) ->
     case {decode_id(MetaTraceId, 16), decode_id(MetaSpanId, 8)} of
         {{ok, TraceId}, {ok, SpanId}} ->
-            Base = #{trace_id => TraceId,
-                     span_id => SpanId},
-            case decode_trace_flags(TraceFlagsHex) of
-                undefined ->
-                    Base;
-                TraceFlags ->
-                    Base#{flags => TraceFlags}
-            end;
+            #{trace_id => TraceId,
+              span_id => SpanId,
+              flags => decode_trace_flags(TraceFlagsHex)};
         _ ->
             #{}
     end.
 
-%% Absent flags metadata omits the field entirely; present but
-%% malformed flags (wrong size, non-binary, non-hex digits) fall back
-%% to 0 rather than raising from binary_to_integer/2.
-decode_trace_flags(undefined) ->
-    undefined;
+%% Absent or malformed flags (wrong size, non-binary, non-hex digits)
+%% are 0 rather than raising from binary_to_integer/2.
 decode_trace_flags(TraceFlagsHex) when is_binary(TraceFlagsHex),
                                        byte_size(TraceFlagsHex) =:= 2 ->
     try
