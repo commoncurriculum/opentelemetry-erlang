@@ -147,22 +147,14 @@ init(Opts) ->
                                 compression => Compression,
                                 protocol => http_protobuf}}
             end;
-        http_protobuf ->
-            HttpcProfile = start_httpc(Opts),
+        HttpProtocol when HttpProtocol =:= http_protobuf ; HttpProtocol =:= http_json ->
+            %% Endpoint parsing can raise, so it runs before an httpc profile exists to leak.
             Endpoints = endpoints_with_timeout(Opts, SSLOptions),
-            {ok, State#{httpc_profile => HttpcProfile,
+            {ok, State#{httpc_profile => start_httpc(Opts),
                         endpoints => Endpoints,
                         headers => Headers,
                         compression => Compression,
-                        protocol => http_protobuf}};
-        http_json ->
-            HttpcProfile = start_httpc(Opts),
-            Endpoints = endpoints_with_timeout(Opts, SSLOptions),
-            {ok, State#{httpc_profile => HttpcProfile,
-                        endpoints => Endpoints,
-                        headers => Headers,
-                        compression => Compression,
-                        protocol => http_json}}
+                        protocol => HttpProtocol}}
     end.
 
 %% Each exporter gets its own httpc profile, so shutting one down never stops another's.
@@ -176,8 +168,13 @@ start_httpc(Opts) ->
                        false -> lists:sort([{ipfamily, inet6fb4} | HttpcOptions0])
                    end,
     {ok, Pid} = inets:start(httpc, [{profile, HttpcProfile}]),
-    ok = httpc:set_options(HttpcOptions, Pid),
-    HttpcProfile.
+    case httpc:set_options(HttpcOptions, Pid) of
+        ok ->
+            HttpcProfile;
+        Error ->
+            _ = inets:stop(httpc, HttpcProfile),
+            erlang:error(Error)
+    end.
 
 %% The arities without a timeout are what opentelemetry_experimental 0.6.0 calls.
 export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->

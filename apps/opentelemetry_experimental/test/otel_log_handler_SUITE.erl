@@ -44,7 +44,8 @@ all() ->
      the_export_interval_can_be_changed,
      the_exporter_cannot_be_changed,
      removing_an_http_handler_stops_its_httpc_profile,
-     exporters_in_one_process_keep_their_own_httpc_profiles].
+     exporters_in_one_process_keep_their_own_httpc_profiles,
+     a_failed_exporter_init_leaves_no_httpc_profile].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -678,6 +679,14 @@ exporters_in_one_process_keep_their_own_httpc_profiles(_Config) ->
     ok = otel_exporter_logs_otlp:shutdown(First),
     ?assertEqual([SecondProfile], HttpcProfiles() -- Before),
     ok = otel_exporter_logs_otlp:shutdown(Second),
+    ?assertEqual([], HttpcProfiles() -- Before).
+
+a_failed_exporter_init_leaves_no_httpc_profile(_Config) ->
+    HttpcProfiles = fun() -> [P || {httpc, P} <- inets:services()] end,
+    Before = HttpcProfiles(),
+    Exporter = {otel_exporter_logs_otlp, #{protocol => http_protobuf,
+                                           endpoints => ["htp://localhost:4318"]}},
+    ?assertEqual(undefined, otel_exporter:init(Exporter)),
     ?assertEqual([], HttpcProfiles() -- Before).
 
 bodies(Logs) ->
