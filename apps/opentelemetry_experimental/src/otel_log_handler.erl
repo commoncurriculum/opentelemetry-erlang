@@ -35,9 +35,7 @@
 
 -export([init/1,
          callback_mode/0,
-         idle/3,
-         exporting/3,
-         handle_event/3,
+         handle_event/4,
          terminate/3]).
 
 -type config() :: #{id => logger:handler_id(),
@@ -52,7 +50,6 @@
 -define(DEFAULT_CALL_TIMEOUT, 5000).
 -define(DEFAULT_MAX_QUEUE_SIZE, 2048).
 -define(DEFAULT_SCHEDULED_DELAY_MS, timer:seconds(5)).
--define(DEFAULT_EXPORTER_TIMEOUT_MS, timer:minutes(5)).
 
 -define(name_to_reg_name(Module, Id),
         list_to_atom(lists:concat([Module, "_", Id]))).
@@ -61,9 +58,7 @@
                exporter_config      :: {module(), term()} | undefined,
                resource             :: otel_resource:t(),
 
-               runner_pid           :: pid() | undefined,
                max_queue_size       :: integer() | infinity,
-               exporting_timeout_ms :: integer(),
                scheduled_delay_ms   :: integer(),
 
                config :: #{},
@@ -141,8 +136,8 @@ changing_config(SetOrUpdate, OldConfig, NewConfig=#{regname := Id}) ->
 %%% Handler being removed
 -spec removing_handler(Config) -> ok when
       Config :: config().
-removing_handler(Config=#{regname := Id}) ->
-    gen_statem:call(Id, {removing_handler, Config}).
+removing_handler(#{regname := Id}) ->
+    gen_statem:stop(Id).
 
 %%%-----------------------------------------------------------------
 %%% Log a string or report
@@ -181,102 +176,79 @@ init([_RegName, Config]) ->
     Resource = otel_resource_detector:get_resource(),
 
     SizeLimit = maps:get(max_queue_size, Config, ?DEFAULT_MAX_QUEUE_SIZE),
-    ExportingTimeout = maps:get(exporting_timeout_ms, Config, ?DEFAULT_EXPORTER_TIMEOUT_MS),
     ScheduledDelay = maps:get(scheduled_delay_ms, Config, ?DEFAULT_SCHEDULED_DELAY_MS),
 
     ExporterConfig = maps:get(exporter, Config, {opentelemetry_exporter, #{protocol => grpc}}),
 
-    {ok, idle, #data{exporter=undefined,
-                     exporter_config=ExporterConfig,
-                     resource=Resource,
-                     config=Config,
-                     max_queue_size=SizeLimit,
-                     exporting_timeout_ms=ExportingTimeout,
-                     scheduled_delay_ms=ScheduledDelay,
-                     batch=#{}}}.
+    {ok, running, #data{exporter=undefined,
+                        exporter_config=ExporterConfig,
+                        resource=Resource,
+                        config=Config,
+                        max_queue_size=SizeLimit,
+                        scheduled_delay_ms=ScheduledDelay,
+                        batch=#{}},
+     [{next_event, internal, init_exporter},
+      {{timeout, export_logs}, ScheduledDelay, export_logs}]}.
 
 callback_mode() ->
-    [state_functions, state_enter].
+    handle_event_function.
 
-idle(enter, _OldState, Data=#data{exporter=undefined,
-                                  exporter_config=ExporterConfig,
-                                  scheduled_delay_ms=SendInterval}) ->
-    Exporter = init_exporter(ExporterConfig),
-    {keep_state, Data#data{exporter=Exporter},
-     [{{timeout, export_logs}, SendInterval, export_logs}]};
-idle(enter, _OldState, #data{scheduled_delay_ms=SendInterval}) ->
-    {keep_state_and_data, [{{timeout, export_logs}, SendInterval, export_logs}]};
-idle(_, export_logs, Data=#data{exporter=undefined,
-                                 exporter_config=ExporterConfig}) ->
-    Exporter = init_exporter(ExporterConfig),
-    {next_state, exporting, Data#data{exporter=Exporter}, [{next_event, internal, export}]};
-idle(_, export_logs, Data) ->
-    {next_state, exporting, Data, [{next_event, internal, export}]};
-idle(EventType, EventContent, Data) ->
-    handle_event(EventType, EventContent, Data).
-
-exporting({timeout, export_logs}, export_logs, _) ->
-    {keep_state_and_data, [postpone]};
-exporting(enter, _OldState, _Data) ->
-    keep_state_and_data;
-exporting(internal, export, Data) ->
-    {next_state, idle, export_batch(Data)};
-exporting(EventType, EventContent, Data) ->
-    handle_event(EventType, EventContent, Data).
-
-handle_event({call, From}, {changing_config, _SetOrUpdate, _OldConfig, NewConfig}, Data) ->
+handle_event(internal, init_exporter, _State, Data) ->
+    {keep_state, with_exporter(Data)};
+handle_event({timeout, export_logs}, export_logs, _State, Data=#data{scheduled_delay_ms=SendInterval}) ->
+    {keep_state, export_batch(Data), [{{timeout, export_logs}, SendInterval, export_logs}]};
+handle_event({call, From}, {changing_config, _SetOrUpdate, _OldConfig, NewConfig}, _State, Data) ->
     {keep_state, Data#data{config=NewConfig}, [{reply, From, NewConfig}]};
-handle_event({call, From}, {removing_handler, Config}, Data) ->
-    {keep_state, export_batch(with_exporter(Data)), [{reply, From, Config}]};
-handle_event({call, From}, {filter_handler, Config}, Data) ->
+handle_event({call, From}, {filter_handler, Config}, _State, Data) ->
     {keep_state, Data, [{reply, From, Config}]};
-handle_event({call, From}, {filter_config, Config}, Data) ->
+handle_event({call, From}, {filter_config, Config}, _State, Data) ->
     {keep_state, Data, [{reply, From, Config}]};
-handle_event({call, From}, force_flush, Data) ->
-    {keep_state, export_batch(with_exporter(Data)), [{reply, From, ok}]};
-handle_event({call, _From}, _Msg, _Data) ->
+handle_event({call, From}, force_flush, _State, Data) ->
+    {keep_state, export_batch(Data), [{reply, From, ok}]};
+handle_event({call, _From}, _Msg, _State, _Data) ->
     keep_state_and_data;
-handle_event(cast, {log, _Scope, _LogEvent}, Data=#data{queued=Queued,
-                                                         max_queue_size=MaxQueueSize,
-                                                         dropped=Dropped})
+handle_event(cast, {log, _Scope, _LogEvent}, _State, Data=#data{queued=Queued,
+                                                                max_queue_size=MaxQueueSize,
+                                                                dropped=Dropped})
   when Queued >= MaxQueueSize ->
     {keep_state, Data#data{dropped=Dropped + 1}};
-handle_event(cast, {log, Scope, LogEvent}, Data=#data{batch=Logs, queued=Queued}) ->
+handle_event(cast, {log, Scope, LogEvent}, _State, Data=#data{batch=Logs, queued=Queued}) ->
     {keep_state, Data#data{batch=maps:update_with(Scope, fun(V) ->
                                                                   [LogEvent | V]
                                                           end, [LogEvent], Logs),
                            queued=Queued + 1}};
-handle_event(_, _, _) ->
+handle_event(_, _, _, _) ->
     keep_state_and_data.
 
 terminate(_Reason, _State, Data) ->
-    _ = export_batch(with_exporter(Data)),
+    _ = export_batch(Data),
     ok.
 
 %%
+
+%% A batch that fails with a retryable error stays queued for the next export.
+export_batch(Data=#data{batch=Batch}) when map_size(Batch) =:= 0 ->
+    Data;
+export_batch(Data0) ->
+    Data=#data{exporter=Exporter,
+               resource=Resource,
+               config=Config,
+               batch=Batch,
+               queued=Queued,
+               dropped=Dropped} = with_exporter(Data0),
+    case export(Exporter, Resource, Batch, Config) of
+        ok ->
+            report_dropped(Data#data{batch=#{}, queued=0});
+        failed_retryable ->
+            report_dropped(Data);
+        failed_not_retryable ->
+            report_dropped(Data#data{batch=#{}, queued=0, dropped=Dropped + Queued})
+    end.
 
 with_exporter(Data=#data{exporter=undefined, exporter_config=ExporterConfig}) ->
     Data#data{exporter=init_exporter(ExporterConfig)};
 with_exporter(Data) ->
     Data.
-
-%% A batch that fails with a retryable error stays queued for the next export.
-export_batch(Data=#data{batch=Batch}) when map_size(Batch) =:= 0 ->
-    report_dropped(Data);
-export_batch(Data=#data{exporter=Exporter,
-                        resource=Resource,
-                        config=Config,
-                        batch=Batch,
-                        queued=Queued,
-                        dropped=Dropped}) ->
-    case export(Exporter, Resource, Batch, Config) of
-        failed_retryable ->
-            report_dropped(Data);
-        failed_not_retryable ->
-            report_dropped(Data#data{batch=#{}, queued=0, dropped=Dropped + Queued});
-        _ ->
-            report_dropped(Data#data{batch=#{}, queued=0})
-    end.
 
 report_dropped(Data=#data{dropped=0}) ->
     Data;
@@ -296,8 +268,10 @@ export(undefined, _, _, _) ->
     ok;
 export(Exporter, Resource, Batch, Config) ->
     try otel_exporter_logs:export(Exporter, {Batch, Config}, Resource) of
-        Result when Result =:= ok; Result =:= success; Result =:= failed_retryable ->
-            Result;
+        Result when Result =:= ok; Result =:= success ->
+            ok;
+        failed_retryable ->
+            failed_retryable;
         _ ->
             failed_not_retryable
     catch

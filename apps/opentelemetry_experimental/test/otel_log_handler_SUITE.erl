@@ -11,6 +11,7 @@
 -eqwalizer({nowarn_function, failed_exports_keep_or_drop_the_batch/1}).
 -eqwalizer({nowarn_function, full_queue_drops_and_reports/1}).
 -eqwalizer({nowarn_function, removing_the_handler_exports_the_batch/1}).
+-eqwalizer({nowarn_function, a_removed_handler_can_be_added_again/1}).
 
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("common_test/include/ct.hrl").
@@ -24,7 +25,8 @@ all() ->
      caller_observed_time_is_kept,
      failed_exports_keep_or_drop_the_batch,
      full_queue_drops_and_reports,
-     removing_the_handler_exports_the_batch].
+     removing_the_handler_exports_the_batch,
+     a_removed_handler_can_be_added_again].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -37,14 +39,8 @@ end_per_suite(Config) ->
     _ = application:stop(opentelemetry_experimental),
     ok.
 
-%% Regression test for the empty-batch wedge: an export interval that elapses
-%% with no buffered logs must not stop the handler from exporting later logs.
-%%
-%% Before the fix, the first `export_logs` tick that fired with an empty batch
-%% fell through to `handle_event/3` (`keep_state_and_data`) and left the
-%% `gen_statem` parked in the `exporting` state. Because only the `idle` state
-%% re-arms the export timer, the handler never exported again after the first
-%% idle interval.
+%% An export interval that elapses with no buffered logs must not stop the
+%% handler from exporting later logs.
 exports_logs_after_idle_interval(_Config) ->
     HandlerId = ?FUNCTION_NAME,
     ok = logger:add_handler(HandlerId, otel_log_handler,
@@ -231,6 +227,14 @@ removing_the_handler_exports_the_batch(_Config) ->
     Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
     ?assertEqual([<<"buffered">>], export_replying(ok)),
     unlink(Remover).
+
+a_removed_handler_can_be_added_again(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    HandlerConfig = #{level => info, exporter => {?MODULE, {logs, self()}}},
+    ok = logger:add_handler(HandlerId, otel_log_handler, HandlerConfig),
+    ok = logger:remove_handler(HandlerId),
+    ok = logger:add_handler(HandlerId, otel_log_handler, HandlerConfig),
+    ok = logger:remove_handler(HandlerId).
 
 export_replying(Result) ->
     receive
