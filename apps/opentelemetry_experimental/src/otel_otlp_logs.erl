@@ -66,9 +66,8 @@ logs_by_scope(ScopeLogs, Config) ->
 
 log_record(#{level := Level,
              msg := Body,
-             meta := Metadata=#{time := ObservedTime}}, Config) ->
-    Time = opentelemetry:timestamp(),
-    {SeverityNumber, SeverityText} = level_to_severity(Level),
+             meta := Metadata}, Config) ->
+    SeverityNumber = level_to_severity(Level),
     Body1 = case format_msg(Body, Metadata, Config) of
                 S when ?IS_STRING(S) ->
                     %% if body is a string, make it a single line
@@ -81,68 +80,76 @@ log_record(#{level := Level,
                 M ->
                     M
             end,
-    Attributes = maps:without([gl, time, report_cb], Metadata),
+    {CorrelationFields, Metadata1} = correlation_fields(Metadata),
+    Attributes = maps:fold(fun code_attribute/3, #{},
+                           maps:without([gl, time, report_cb, otel_observed_time], Metadata1)),
     Attributes1 = maps:fold(fun(K, V, Acc) ->
                                     [#{key => otel_otlp_common:to_binary(K),
                                        value => otel_otlp_common:to_any_value(V)} | Acc]
                             end, [], Attributes),
     DroppedAttributesCount = maps:size(Attributes) - length(Attributes1),
-    Flags = 0,
-
-    %% Note: otel_trace_id and otel_span_id from hex_span_ctx are now binaries, not charlists.
-    %% They are hex encoded, but the OTLP trace_id and span_id fields are the
-    %% raw 16/8 bytes, so they must be decoded before being put in the
-    %% LogRecord. If either id can't be decoded then the correlation fields
-    %% are omitted entirely rather than exporting garbage ids.
-    LogRecord = case Metadata of
-        #{otel_trace_id := MetaTraceId,
-          otel_span_id := MetaSpanId} ->
-            correlation_fields(MetaTraceId, MetaSpanId,
-                               maps:get(otel_trace_flags, Metadata, undefined));
-        _ ->
-            #{}
-    end,
-
-
-
-    LogRecord#{time_unix_nano          => opentelemetry:timestamp_to_nano(Time),
-               observed_time_unix_nano => erlang:convert_time_unit(ObservedTime, microsecond, nanosecond),
-               severity_number         => SeverityNumber,
-               severity_text           => SeverityText,
+    LogRecord = maps:merge(CorrelationFields, event_time(Metadata)),
+    LogRecord#{observed_time_unix_nano =>
+                   maps:get(otel_observed_time, Metadata, os:system_time(nanosecond)),
+               severity_number        => SeverityNumber,
+               severity_text           => atom_to_binary(Level, utf8),
                body                    => otel_otlp_common:to_any_value(Body1),
                attributes              => Attributes1,
                dropped_attributes_count => DroppedAttributesCount,
-               flags                   => Flags
+               flags                   => maps:get(flags, LogRecord, 0)
               }.
+
+%% Without a source time the field is left out, and receivers use the
+%% observed time. `time' is in microseconds.
+event_time(#{time := Time}) when is_integer(Time) ->
+    #{time_unix_nano => erlang:convert_time_unit(Time, microsecond, nanosecond)};
+event_time(_Metadata) ->
+    #{}.
+
+%% Metadata that doesn't fit its semantic convention stays under its own key.
+code_attribute(mfa, {Module, Function, Arity}, Acc)
+  when is_atom(Module), is_atom(Function), is_integer(Arity) ->
+    Acc#{'code.function.name' =>
+             unicode:characters_to_binary(io_lib:format("~ts:~ts/~b", [Module, Function, Arity]))};
+code_attribute(file, File, Acc) ->
+    try unicode:characters_to_binary(File) of
+        Path when is_binary(Path) ->
+            Acc#{'code.file.path' => Path};
+        _ ->
+            Acc#{file => File}
+    catch
+        _:_ ->
+            Acc#{file => File}
+    end;
+code_attribute(line, Line, Acc) when is_integer(Line) ->
+    Acc#{'code.line.number' => Line};
+code_attribute(Key, Value, Acc) ->
+    Acc#{Key => Value}.
 
 %% Decode a trace or span id from logger metadata into the raw bytes the
 %% OTLP LogRecord expects. The metadata value is a lowercase hex encoded
 %% binary when set by `otel_span:hex_span_ctx/1' (a hex encoded charlist
 %% in older versions of the API) but raw ids are also accepted in case
 %% the user set the metadata themselves.
-%% Decode both correlation ids together: either both are valid and the
-%% correlation fields are returned (trace_flags added only when the
-%% metadata carried it), or all correlation fields are omitted.
-correlation_fields(MetaTraceId, MetaSpanId, TraceFlagsHex) ->
+%% Decode both correlation ids together: either both are valid and they
+%% move from the metadata into the correlation fields, or the metadata
+%% keeps them, to be exported as attributes.
+correlation_fields(Metadata=#{otel_trace_id := MetaTraceId,
+                              otel_span_id := MetaSpanId}) ->
     case {decode_id(MetaTraceId, 16), decode_id(MetaSpanId, 8)} of
         {{ok, TraceId}, {ok, SpanId}} ->
-            Base = #{trace_id => TraceId,
-                     span_id => SpanId},
-            case decode_trace_flags(TraceFlagsHex) of
-                undefined ->
-                    Base;
-                TraceFlags ->
-                    Base#{trace_flags => TraceFlags}
-            end;
+            {#{trace_id => TraceId,
+               span_id => SpanId,
+               flags => decode_trace_flags(maps:get(otel_trace_flags, Metadata, undefined))},
+             maps:without([otel_trace_id, otel_span_id, otel_trace_flags], Metadata)};
         _ ->
-            #{}
-    end.
+            {#{}, Metadata}
+    end;
+correlation_fields(Metadata) ->
+    {#{}, Metadata}.
 
-%% Absent flags metadata omits the field entirely; present but
-%% malformed flags (wrong size, non-binary, non-hex digits) fall back
-%% to 0 rather than raising from binary_to_integer/2.
-decode_trace_flags(undefined) ->
-    undefined;
+%% Absent or malformed flags (wrong size, non-binary, non-hex digits)
+%% are 0 rather than raising from binary_to_integer/2.
 decode_trace_flags(TraceFlagsHex) when is_binary(TraceFlagsHex),
                                        byte_size(TraceFlagsHex) =:= 2 ->
     try
@@ -305,18 +312,18 @@ chardata_to_list(Chardata) ->
     end.
 
 level_to_severity(emergency)->
-    {'SEVERITY_NUMBER_FATAL', <<"SEVERITY_NUMBER_FATAL">>};
+    'SEVERITY_NUMBER_FATAL';
 level_to_severity(alert)->
-    {'SEVERITY_NUMBER_ERROR3', <<"SEVERITY_NUMBER_ERROR3">>};
+    'SEVERITY_NUMBER_ERROR3';
 level_to_severity(critical)->
-    {'SEVERITY_NUMBER_ERROR2', <<"SEVERITY_NUMBER_ERROR2">>};
+    'SEVERITY_NUMBER_ERROR2';
 level_to_severity(error)->
-    {'SEVERITY_NUMBER_ERROR', <<"SEVERITY_NUMBER_ERROR">>};
+    'SEVERITY_NUMBER_ERROR';
 level_to_severity(warning)->
-    {'SEVERITY_NUMBER_WARN', <<"SEVERITY_NUMBER_WARN">>};
+    'SEVERITY_NUMBER_WARN';
 level_to_severity(notice)->
-    {'SEVERITY_NUMBER_INFO2', <<"SEVERITY_NUMBER_INFO2">>};
+    'SEVERITY_NUMBER_INFO2';
 level_to_severity(info)->
-    {'SEVERITY_NUMBER_INFO', <<"SEVERITY_NUMBER_INFO">>};
+    'SEVERITY_NUMBER_INFO';
 level_to_severity(debug)->
-    {'SEVERITY_NUMBER_DEBUG', <<"SEVERITY_NUMBER_DEBUG">>}.
+    'SEVERITY_NUMBER_DEBUG'.

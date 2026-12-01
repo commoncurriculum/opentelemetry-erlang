@@ -18,12 +18,32 @@ all() ->
      charlist_ids,
      raw_binary_ids,
      ids_without_trace_flags,
-     non_hex_ids_dropped,
+     non_hex_ids_kept_as_attributes,
      wrong_size_ids_dropped,
      partially_invalid_ids_dropped,
      no_span_ctx_metadata,
      non_chardata_list_ids_dropped,
-     non_hex_trace_flags_default_to_zero].
+     non_hex_trace_flags_default_to_zero,
+     code_location_as_semconv_attributes,
+     span_ctx_metadata_not_attributes,
+     non_chardata_file_kept,
+     severity_text_is_the_logger_level,
+     missing_times].
+
+%% An event without `time' leaves the source time out, and one without
+%% `otel_observed_time' gets an observed time when it is encoded.
+missing_times(_Config) ->
+    LogEvent = #{level => info, msg => {string, "hello"}, meta => #{}},
+    Scope = #instrumentation_scope{name = <<"test_scope">>,
+                                   version = <<"1.0.0">>},
+    Before = os:system_time(nanosecond),
+    #{resource_logs :=
+          [#{scope_logs := [#{log_records := [LogRecord]}]}]} =
+        otel_otlp_logs:to_proto(#{Scope => [LogEvent]},
+                                otel_resource:create([]), #{}),
+    ?assertNot(maps:is_key(time_unix_nano, LogRecord)),
+    #{observed_time_unix_nano := ObservedTime} = LogRecord,
+    ?assert(Before =< ObservedTime).
 
 %% ids set by `otel_span:hex_span_ctx/1' are lowercase hex binaries and
 %% must be decoded to the raw bytes the OTLP LogRecord expects
@@ -33,7 +53,7 @@ hex_binary_ids(_Config) ->
                                     otel_trace_flags => <<"01">>}),
     ?assertMatch(#{trace_id := ?TRACE_ID,
                    span_id := ?SPAN_ID,
-                   trace_flags := 1}, LogRecord).
+                   flags := 1}, LogRecord).
 
 uppercase_hex_binary_ids(_Config) ->
     LogRecord = export_log_record(#{otel_trace_id => <<"ABCDEF0123456789ABCDEF0123456789">>,
@@ -41,7 +61,7 @@ uppercase_hex_binary_ids(_Config) ->
                                     otel_trace_flags => <<"01">>}),
     ?assertMatch(#{trace_id := ?TRACE_ID,
                    span_id := ?SPAN_ID,
-                   trace_flags := 1}, LogRecord).
+                   flags := 1}, LogRecord).
 
 %% older versions of `otel_span:hex_span_ctx/1' returned charlists
 charlist_ids(_Config) ->
@@ -50,7 +70,7 @@ charlist_ids(_Config) ->
                                     otel_trace_flags => <<"01">>}),
     ?assertMatch(#{trace_id := ?TRACE_ID,
                    span_id := ?SPAN_ID,
-                   trace_flags := 1}, LogRecord).
+                   flags := 1}, LogRecord).
 
 %% raw ids pass through unchanged
 raw_binary_ids(_Config) ->
@@ -59,22 +79,26 @@ raw_binary_ids(_Config) ->
                                     otel_trace_flags => <<"00">>}),
     ?assertMatch(#{trace_id := ?TRACE_ID,
                    span_id := ?SPAN_ID,
-                   trace_flags := 0}, LogRecord).
+                   flags := 0}, LogRecord).
 
 ids_without_trace_flags(_Config) ->
     LogRecord = export_log_record(#{otel_trace_id => ?HEX_TRACE_ID,
                                     otel_span_id => ?HEX_SPAN_ID}),
     ?assertMatch(#{trace_id := ?TRACE_ID,
-                   span_id := ?SPAN_ID}, LogRecord),
-    ?assertNot(maps:is_key(trace_flags, LogRecord)).
+                   span_id := ?SPAN_ID,
+                   flags := 0}, LogRecord).
 
-%% ids that can't be decoded must be dropped, along with the trace
-%% flags, instead of being exported as garbage
-non_hex_ids_dropped(_Config) ->
+%% ids that can't be decoded are not correlation fields, but they stay
+%% on the record as attributes
+non_hex_ids_kept_as_attributes(_Config) ->
     LogRecord = export_log_record(#{otel_trace_id => binary:copy(<<"zz">>, 16),
                                     otel_span_id => binary:copy(<<"zz">>, 8),
                                     otel_trace_flags => <<"01">>}),
-    assert_no_span_ctx(LogRecord).
+    assert_no_span_ctx(LogRecord),
+    ?assertEqual(#{<<"otel_trace_id">> => {string_value, binary:copy(<<"zz">>, 16)},
+                   <<"otel_span_id">> => {string_value, binary:copy(<<"zz">>, 8)},
+                   <<"otel_trace_flags">> => {string_value, <<"01">>}},
+                 attributes(LogRecord)).
 
 wrong_size_ids_dropped(_Config) ->
     %% odd number of hex digits
@@ -98,11 +122,50 @@ no_span_ctx_metadata(_Config) ->
                    severity_number := 'SEVERITY_NUMBER_INFO',
                    time_unix_nano := _}, LogRecord).
 
+code_location_as_semconv_attributes(_Config) ->
+    LogRecord = export_log_record(#{mfa => {'Elixir.Oban.Telemetry', log, 2},
+                                    file => "lib/oban/telemetry.ex",
+                                    line => 681}),
+    ?assertEqual(#{<<"code.function.name">> => {string_value, <<"Elixir.Oban.Telemetry:log/2">>},
+                   <<"code.file.path">> => {string_value, <<"lib/oban/telemetry.ex">>},
+                   <<"code.line.number">> => {int_value, 681}},
+                 attributes(LogRecord)).
+
+span_ctx_metadata_not_attributes(_Config) ->
+    LogRecord = export_log_record(#{otel_trace_id => ?HEX_TRACE_ID,
+                                    otel_span_id => ?HEX_SPAN_ID,
+                                    otel_trace_flags => <<"01">>}),
+    ?assertEqual(#{}, attributes(LogRecord)).
+
+non_chardata_file_kept(_Config) ->
+    LogRecord = export_log_record(#{file => [an_atom]}),
+    ?assertMatch(#{<<"file">> := _}, attributes(LogRecord)),
+    ?assertNot(maps:is_key(<<"code.file.path">>, attributes(LogRecord))).
+
+severity_text_is_the_logger_level(_Config) ->
+    Expected = [{emergency, 'SEVERITY_NUMBER_FATAL', <<"emergency">>},
+                {alert, 'SEVERITY_NUMBER_ERROR3', <<"alert">>},
+                {critical, 'SEVERITY_NUMBER_ERROR2', <<"critical">>},
+                {error, 'SEVERITY_NUMBER_ERROR', <<"error">>},
+                {warning, 'SEVERITY_NUMBER_WARN', <<"warning">>},
+                {notice, 'SEVERITY_NUMBER_INFO2', <<"notice">>},
+                {info, 'SEVERITY_NUMBER_INFO', <<"info">>},
+                {debug, 'SEVERITY_NUMBER_DEBUG', <<"debug">>}],
+    [?assertMatch(#{severity_number := Number, severity_text := Text},
+                  export_log_record(Level, #{}))
+     || {Level, Number, Text} <- Expected].
+
 %%
 
+attributes(#{attributes := Attributes}) ->
+    maps:from_list([{Key, Value} || #{key := Key, value := #{value := Value}} <- Attributes]).
+
 export_log_record(SpanCtxMetadata) ->
+    export_log_record(info, SpanCtxMetadata).
+
+export_log_record(Level, SpanCtxMetadata) ->
     Metadata = SpanCtxMetadata#{time => erlang:system_time(microsecond)},
-    LogEvent = #{level => info,
+    LogEvent = #{level => Level,
                  msg => {string, "hello"},
                  meta => Metadata},
     Scope = #instrumentation_scope{name = <<"test_scope">>,
@@ -117,7 +180,7 @@ export_log_record(SpanCtxMetadata) ->
 assert_no_span_ctx(LogRecord) ->
     ?assertNot(maps:is_key(trace_id, LogRecord)),
     ?assertNot(maps:is_key(span_id, LogRecord)),
-    ?assertNot(maps:is_key(trace_flags, LogRecord)).
+    ?assertEqual(0, maps:get(flags, LogRecord)).
 
 non_chardata_list_ids_dropped(_Config) ->
     LogRecord = export_log_record(#{otel_trace_id => [an_atom, "abc"],
@@ -133,5 +196,5 @@ non_hex_trace_flags_default_to_zero(_Config) ->
                                     otel_trace_flags => <<"zz">>}),
     ?assertEqual(<<16#00112233445566778899aabbccddeeff:128>>, maps:get(trace_id, LogRecord)),
     ?assertEqual(<<16#0011223344556677:64>>, maps:get(span_id, LogRecord)),
-    ?assertEqual(0, maps:get(trace_flags, LogRecord)),
+    ?assertEqual(0, maps:get(flags, LogRecord)),
     ok.
