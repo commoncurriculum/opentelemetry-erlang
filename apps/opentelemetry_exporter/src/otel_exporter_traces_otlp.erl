@@ -112,8 +112,7 @@
                 headers :: otel_exporter_otlp:headers(),
                 compression :: otel_exporter_otlp:compression() | undefined,
                 grpc_metadata :: map() | undefined,
-                endpoints :: [otel_exporter_otlp:endpoint_map()],
-                timeout :: timeout()}).
+                endpoints :: [otel_exporter_otlp:endpoint_map()]}).
 
 %% @doc Initialize the exporter based on the provided configuration.
 -spec init(otel_exporter_otlp:opts()) -> {ok, #state{}}.
@@ -126,40 +125,34 @@ init(Opts) ->
                headers := Headers,
                compression := Compression,
                grpc_metadata := Metadata,
-               protocol := grpc,
-               timeout := Timeout}} ->
+               protocol := grpc}} ->
             {ok, #state{channel=Channel,
                         channel_pid=ChannelPid,
                         endpoints=Endpoints,
                         headers=Headers,
                         compression=Compression,
                         grpc_metadata=Metadata,
-                        protocol=grpc,
-                        timeout=Timeout}};
+                        protocol=grpc}};
         {ok, #{httpc_profile := HttpcProfile,
                endpoints := Endpoints,
                headers := Headers,
                compression := Compression,
-               protocol := http_protobuf,
-               timeout := Timeout}} ->
+               protocol := http_protobuf}} ->
             {ok, #state{httpc_profile=HttpcProfile,
                         endpoints=Endpoints,
                         headers=Headers,
                         compression=Compression,
-                        protocol=http_protobuf,
-                        timeout=Timeout}};
+                        protocol=http_protobuf}};
         {ok, #{httpc_profile := HttpcProfile,
                endpoints := Endpoints,
                headers := Headers,
                compression := Compression,
-               protocol := http_json,
-               timeout := Timeout}} ->
+               protocol := http_json}} ->
             {ok, #state{httpc_profile=HttpcProfile,
                         endpoints=Endpoints,
                         headers=Headers,
                         compression=Compression,
-                        protocol=http_json,
-                        timeout=Timeout}}
+                        protocol=http_json}}
     end.
 
 %% @doc Export OTLP protocol telemery data to the configured endpoints.
@@ -169,12 +162,12 @@ export(Tab, Resource, #state{protocol=http_protobuf,
                              httpc_profile=HttpcProfile,
                              headers=Headers,
                              compression=Compression,
-                             timeout=Timeout,
                              endpoints=[#{scheme := Scheme,
                                           host := Host,
                                           path := Path,
                                           port := Port,
-                                          ssl_options := SSLOptions} | _]}) ->
+                                          ssl_options := SSLOptions,
+                                          timeout := Timeout} | _]}) ->
     case uri_string:normalize(#{scheme => Scheme,
                                 host => Host,
                                 port => Port,
@@ -196,7 +189,7 @@ export(Tab, Resource, #state{protocol=http_protobuf,
 export(Tab, Resource, #state{protocol=grpc,
                              grpc_metadata=Metadata,
                              channel=Channel,
-                             timeout=Timeout}) ->
+                             endpoints=[#{timeout := Timeout} | _]}) ->
     case otel_otlp_traces:to_proto(Tab, Resource) of
         empty ->
             ok;
@@ -254,8 +247,8 @@ config_mapping() ->
      %% {"OTEL_EXPORTER_OTLP_CERTIFICATE", otlp_certificate, path},
      %% {"OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE", otlp_traces_certificate, path},
 
-     {"OTEL_EXPORTER_OTLP_TIMEOUT", otlp_timeout, integer},
-     {"OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", otlp_traces_timeout, integer},
+     {"OTEL_EXPORTER_OTLP_TIMEOUT", otlp_timeout, integer_infinity},
+     {"OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", otlp_traces_timeout, integer_infinity},
 
      {"OTEL_EXPORTER_SSL_OPTIONS", ssl_options, key_value_list}
     ].

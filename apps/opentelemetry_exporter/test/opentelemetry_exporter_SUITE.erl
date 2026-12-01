@@ -13,13 +13,18 @@
 -include_lib("opentelemetry_api/include/otel_tracer.hrl").
 -include_lib("opentelemetry/include/otel_span.hrl").
 
+%% The exporter state as hex opentelemetry_experimental 0.6.0 defines it. Its metrics and logs
+%% exporters match the state opentelemetry_exporter:init/1 returns against this record.
+-record(state, {channel, httpc_profile, protocol, channel_pid, headers, compression,
+                grpc_metadata, endpoints}).
+
 all() ->
     [{group, functional}, {group, http_protobuf}, {group, http_protobuf_gzip},
      {group, grpc}, {group, grpc_gzip}].
 
 groups() ->
     [{functional, [], [configuration, span_round_trip, span_flags, ets_instrumentation_info, to_any_value_boolean, to_attributes,
-                       http_export_times_out, grpc_export_without_a_deadline,
+                       http_export_times_out, grpc_export_times_out, grpc_export_without_a_deadline,
                        experimental_0_6_can_still_call_the_exporter]},
      {grpc, [], [verify_export]},
      {grpc_gzip, [], [verify_export]},
@@ -120,6 +125,8 @@ configuration(_Config) ->
                        []
                       )),
         application:unset_env(opentelemetry_exporter, ssl_options),
+        application:unset_env(opentelemetry_exporter, otlp_timeout),
+        application:unset_env(opentelemetry_exporter, otlp_traces_timeout),
 
         ?assertMatch([#{scheme := "http", host := "localhost", port := 443, path := [], ssl_options := [{cacertfile, "/etc/ssl/cert.pem"}]}],
                      otel_exporter_otlp:endpoints(["http://localhost:443"], [{cacertfile, "/etc/ssl/cert.pem"}])),
@@ -243,6 +250,12 @@ configuration(_Config) ->
                      otel_exporter_traces_otlp:merge_with_environment(#{})),
         os:unsetenv("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"),
         os:unsetenv("OTEL_EXPORTER_OTLP_TIMEOUT"),
+        application:set_env(opentelemetry_exporter, otlp_timeout, infinity),
+        ?assertMatch(#{timeout := infinity},
+                     otel_exporter_traces_otlp:merge_with_environment(#{})),
+        application:set_env(opentelemetry_exporter, otlp_traces_timeout, infinity),
+        ?assertMatch(#{timeout := infinity},
+                     otel_exporter_traces_otlp:merge_with_environment(#{timeout => 2500})),
 
         ok
     after
@@ -614,12 +627,51 @@ user_agent(Config) ->
     ?assert(meck:validate(httpc)),
     meck:unload(httpc).
 
-grpc_export_without_a_deadline(_Config) ->
-    {ok, _} = application:ensure_all_started(grpcbox),
-    ?assertEqual(error, otel_exporter_otlp:export_grpc(ctx:new(), opentelemetry_trace_service, #{}, #{},
-                                                       no_such_channel, infinity)).
+grpc_export_times_out(_Config) ->
+    with_slow_grpc_collector(
+      fun(Channel) ->
+              Started = erlang:monotonic_time(millisecond),
+              ?assertEqual(error, otel_exporter_otlp:export_grpc(ctx:new(), opentelemetry_trace_service, #{}, #{},
+                                                                 Channel, 500)),
+              Elapsed = erlang:monotonic_time(millisecond) - Started,
+              ?assert(Elapsed >= 500 andalso Elapsed < 2000)
+      end).
 
-%% The hex release of opentelemetry_experimental 0.6.0 calls these.
+%% grpcbox gives up after 5 seconds unless the deadline is infinity.
+grpc_export_without_a_deadline(_Config) ->
+    with_slow_grpc_collector(
+      fun(Channel) ->
+              ?assertEqual(ok, otel_exporter_otlp:export_grpc(ctx:new(), opentelemetry_trace_service, #{}, #{},
+                                                              Channel, infinity))
+      end).
+
+with_slow_grpc_collector(Fun) ->
+    {ok, _} = application:ensure_all_started(grpcbox),
+    {ok, Probe} = gen_tcp:listen(0, []),
+    {ok, Port} = inet:port(Probe),
+    ok = gen_tcp:close(Probe),
+    ListenOpts = #{port => Port, ip => {127,0,0,1}},
+    {ok, _} = grpcbox:start_server(#{grpc_opts => #{service_protos => [opentelemetry_exporter_trace_service_pb],
+                                                         services => #{'opentelemetry.proto.collector.trace.v1.TraceService' =>
+                                                                           slow_trace_service}},
+                                          listen_opts => ListenOpts}),
+    Channel = make_ref(),
+    {ok, ChannelPid} = grpcbox_channel:start_link(Channel, [{http, "127.0.0.1", Port, []}], #{}),
+    unlink(ChannelPid),
+    await_ready(Channel, 50),
+    try
+        Fun(Channel)
+    after
+        grpcbox_channel:stop(Channel),
+        grpcbox_services_simple_sup:terminate_child(ListenOpts)
+    end.
+
+await_ready(Channel, Attempts) ->
+    case grpcbox_channel:is_ready(Channel) of
+        true -> ok;
+        false when Attempts > 0 -> timer:sleep(20), await_ready(Channel, Attempts - 1)
+    end.
+
 experimental_0_6_can_still_call_the_exporter(_Config) ->
     {module, otel_exporter_otlp} = code:ensure_loaded(otel_exporter_otlp),
     [?assert(erlang:function_exported(otel_exporter_otlp, F, A))
@@ -627,4 +679,11 @@ experimental_0_6_can_still_call_the_exporter(_Config) ->
     ?assertMatch(#{timeout := 10000},
                  otel_exporter_otlp:merge_with_environment([], [], #{}, otlp_traces_endpoint, otlp_traces_headers,
                                                            otlp_traces_protocol, otlp_traces_compression,
-                                                           "/v1/traces")).
+                                                           "/v1/traces")),
+    {ok, _} = application:ensure_all_started(inets),
+    {ok, State} = opentelemetry_exporter:init(#{protocol => http_protobuf,
+                                                endpoints => [{http, "localhost", 4318, []}]}),
+    ?assertMatch(#state{protocol=http_protobuf,
+                        endpoints=[#{scheme := "http", host := "localhost", port := 4318}]},
+                 State),
+    opentelemetry_exporter:shutdown(State).

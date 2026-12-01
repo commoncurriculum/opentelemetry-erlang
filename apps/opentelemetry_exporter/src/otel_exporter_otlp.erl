@@ -50,7 +50,8 @@
                           host := unicode:chardata(),
                           path => unicode:chardata(),
                           port => integer(),
-                          ssl_options => list()}.
+                          ssl_options => list(),
+                          timeout => timeout()}.
 
 -type protocol() :: grpc | http_protobuf | http_json.
 -type compression() :: gzip.
@@ -94,8 +95,7 @@
                    headers := headers(),
                    compression := compression() | undefined,
                    grpc_metadata := map() | undefined,
-                   endpoints := [endpoint_map()],
-                   timeout := timeout()}.
+                   endpoints := [endpoint_map()]}.
 
 %% @doc Initialize the exporter based on the provided configuration.
 -spec init(opts()) -> {ok, state()}.
@@ -107,15 +107,14 @@ init(Opts) ->
               headers => [],
               compression => undefined,
               grpc_metadata => undefined,
-              endpoints => [],
-              timeout => maps:get(timeout, Opts, ?DEFAULT_TIMEOUT_MS)},
+              endpoints => []},
 
     SSLOptions = maps:get(ssl_options, Opts, undefined),
     Headers = headers(maps:get(headers, Opts, [])),
     Compression = maps:get(compression, Opts, undefined),
     case maps:get(protocol, Opts, http_protobuf) of
         grpc ->
-            Endpoints = endpoints(maps:get(endpoints, Opts), SSLOptions),
+            Endpoints = endpoints_with_timeout(Opts, SSLOptions),
             ChannelOpts = maps:get(channel_opts, Opts, #{}),
             UpdatedChannelOpts = case Compression of
                                    undefined -> ChannelOpts;
@@ -150,7 +149,7 @@ init(Opts) ->
             end;
         http_protobuf ->
             HttpcProfile = start_httpc(Opts),
-            Endpoints = endpoints(maps:get(endpoints, Opts), SSLOptions),
+            Endpoints = endpoints_with_timeout(Opts, SSLOptions),
             {ok, State#{httpc_profile => HttpcProfile,
                         endpoints => Endpoints,
                         headers => Headers,
@@ -158,7 +157,7 @@ init(Opts) ->
                         protocol => http_protobuf}};
         http_json ->
             HttpcProfile = start_httpc(Opts),
-            Endpoints = endpoints(maps:get(endpoints, Opts), SSLOptions),
+            Endpoints = endpoints_with_timeout(Opts, SSLOptions),
             {ok, State#{httpc_profile => HttpcProfile,
                         endpoints => Endpoints,
                         headers => Headers,
@@ -236,8 +235,8 @@ export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel, Timeout) ->
             error
     end.
 
-with_deadline(GrpcCtx, infinity) ->
-    GrpcCtx;
+with_deadline(_GrpcCtx, infinity) ->
+    ctx:with_deadline(infinity);
 with_deadline(GrpcCtx, Timeout) ->
     ctx:with_deadline_after(GrpcCtx, Timeout, millisecond).
 
@@ -268,6 +267,10 @@ user_agent() ->
     lists:flatten(io_lib:format("OTel-OTLP-Exporter-erlang/~s", [ExporterVsn])).
 
 -spec endpoints(endpoint() | [endpoint()], list() | undefined) -> [endpoint_map()].
+endpoints_with_timeout(Opts, SSLOptions) ->
+    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT_MS),
+    [Endpoint#{timeout => Timeout} || Endpoint <- endpoints(maps:get(endpoints, Opts), SSLOptions)].
+
 endpoints(List, DefaultSSLOpts) when is_list(List) ->
     Endpoints = case io_lib:printable_list(List) of
                     true ->

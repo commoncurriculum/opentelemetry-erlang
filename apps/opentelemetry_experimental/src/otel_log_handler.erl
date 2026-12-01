@@ -173,12 +173,10 @@ log(#{meta := #{domain := [?MODULE]}}, _Config) ->
 log(LogEvent=#{meta := Metadata}, Config=#{pid := Pid, queue_counts := QueueCounts}) ->
     case atomics:get(QueueCounts, ?LIFECYCLE) of
         ?OPEN ->
-            Queued = atomics:add_get(QueueCounts, ?QUEUED, 1),
-            case Queued > maps:get(max_queue_size, Config, ?DEFAULT_MAX_QUEUE_SIZE) of
-                true ->
-                    atomics:sub(QueueCounts, ?QUEUED, 1),
+            case reserve_queue_slot(QueueCounts, maps:get(max_queue_size, Config, ?DEFAULT_MAX_QUEUE_SIZE)) of
+                full ->
                     count_dropped(QueueCounts, 1);
-                false ->
+                reserved ->
                     gen_statem:cast(Pid, {log, scope(LogEvent), LogEvent#{meta => observed_time(Metadata)}}),
                     case atomics:get(QueueCounts, ?LIFECYCLE) of
                         ?CLOSED ->
@@ -189,6 +187,17 @@ log(LogEvent=#{meta := Metadata}, Config=#{pid := Pid, queue_counts := QueueCoun
             end;
         _ ->
             count_dropped(QueueCounts, 1)
+    end.
+
+reserve_queue_slot(QueueCounts, MaxQueueSize) ->
+    case atomics:get(QueueCounts, ?QUEUED) of
+        Queued when Queued >= MaxQueueSize ->
+            full;
+        Queued ->
+            case atomics:compare_exchange(QueueCounts, ?QUEUED, Queued, Queued + 1) of
+                ok -> reserved;
+                _ -> reserve_queue_slot(QueueCounts, MaxQueueSize)
+            end
     end.
 
 scope(#{meta := #{otel_scope := Scope=#instrumentation_scope{}}}) ->
