@@ -37,7 +37,8 @@
          callback_mode/0,
          idle/3,
          exporting/3,
-         handle_event/3]).
+         handle_event/3,
+         terminate/3]).
 
 -type config() :: #{id => logger:handler_id(),
                     regname := atom(),
@@ -66,7 +67,9 @@
                scheduled_delay_ms   :: integer(),
 
                config :: #{},
-               batch  :: #{opentelemetry:instrumentation_scope() => [logger:log_event()]}}).
+               batch  :: #{opentelemetry:instrumentation_scope() => [logger:log_event()]},
+               queued  = 0 :: non_neg_integer(),
+               dropped = 0 :: non_neg_integer()}).
 
 start_link(RegName, Config) ->
     gen_statem:start_link({local, RegName}, ?MODULE, [RegName, Config], []).
@@ -187,10 +190,7 @@ init([_RegName, Config]) ->
                      exporter_config=ExporterConfig,
                      resource=Resource,
                      config=Config,
-                     max_queue_size=case SizeLimit of
-                                        infinity -> infinity;
-                                        _ -> SizeLimit div erlang:system_info(wordsize)
-                                    end,
+                     max_queue_size=SizeLimit,
                      exporting_timeout_ms=ExportingTimeout,
                      scheduled_delay_ms=ScheduledDelay,
                      batch=#{}}}.
@@ -219,51 +219,70 @@ exporting({timeout, export_logs}, export_logs, _) ->
     {keep_state_and_data, [postpone]};
 exporting(enter, _OldState, _Data) ->
     keep_state_and_data;
-exporting(internal, export, Data=#data{exporter=Exporter,
-                                       resource=Resource,
-                                       config=Config,
-                                       batch=Batch}) when map_size(Batch) =/= 0 ->
-    _ = export(Exporter, Resource, Batch, Config),
-    {next_state, idle, Data#data{batch=#{}}};
-exporting(internal, export, Data=#data{batch=Batch}) when map_size(Batch) =:= 0 ->
-    %% Nothing accumulated this interval. Return to `idle` so its `enter` clause
-    %% re-arms the export timer. Without this clause an empty tick falls through
-    %% to `handle_event/3` (`keep_state_and_data`) and the handler stays in
-    %% `exporting` forever, never exporting again after the first idle interval.
-    {next_state, idle, Data};
+exporting(internal, export, Data) ->
+    {next_state, idle, export_batch(Data)};
 exporting(EventType, EventContent, Data) ->
     handle_event(EventType, EventContent, Data).
 
 handle_event({call, From}, {changing_config, _SetOrUpdate, _OldConfig, NewConfig}, Data) ->
     {keep_state, Data#data{config=NewConfig}, [{reply, From, NewConfig}]};
-handle_event({call, From}, {removing_handler, Config}, _Data) ->
-    %% TODO: flush
-    {keep_state_and_data, [{reply, From, Config}]};
+handle_event({call, From}, {removing_handler, Config}, Data) ->
+    {keep_state, export_batch(with_exporter(Data)), [{reply, From, Config}]};
 handle_event({call, From}, {filter_handler, Config}, Data) ->
     {keep_state, Data, [{reply, From, Config}]};
 handle_event({call, From}, {filter_config, Config}, Data) ->
     {keep_state, Data, [{reply, From, Config}]};
-handle_event({call, From}, force_flush, Data=#data{exporter=Exporter0,
-                                                   exporter_config=ExporterConfig,
-                                                   resource=Resource,
-                                                   config=Config,
-                                                   batch=Batch}) ->
-    Exporter = case Exporter0 of
-                   undefined -> init_exporter(ExporterConfig);
-                   _ -> Exporter0
-               end,
-    _ = map_size(Batch) =/= 0 andalso export(Exporter, Resource, Batch, Config),
-    {keep_state, Data#data{exporter=Exporter, batch=#{}}, [{reply, From, ok}]};
+handle_event({call, From}, force_flush, Data) ->
+    {keep_state, export_batch(with_exporter(Data)), [{reply, From, ok}]};
 handle_event({call, _From}, _Msg, _Data) ->
     keep_state_and_data;
-handle_event(cast, {log, Scope, LogEvent}, Data=#data{batch=Logs}) ->
+handle_event(cast, {log, _Scope, _LogEvent}, Data=#data{queued=Queued,
+                                                         max_queue_size=MaxQueueSize,
+                                                         dropped=Dropped})
+  when Queued >= MaxQueueSize ->
+    {keep_state, Data#data{dropped=Dropped + 1}};
+handle_event(cast, {log, Scope, LogEvent}, Data=#data{batch=Logs, queued=Queued}) ->
     {keep_state, Data#data{batch=maps:update_with(Scope, fun(V) ->
                                                                   [LogEvent | V]
-                                                          end, [LogEvent], Logs)}};
+                                                          end, [LogEvent], Logs),
+                           queued=Queued + 1}};
 handle_event(_, _, _) ->
     keep_state_and_data.
 
+terminate(_Reason, _State, Data) ->
+    _ = export_batch(with_exporter(Data)),
+    ok.
+
 %%
+
+with_exporter(Data=#data{exporter=undefined, exporter_config=ExporterConfig}) ->
+    Data#data{exporter=init_exporter(ExporterConfig)};
+with_exporter(Data) ->
+    Data.
+
+%% A batch that fails with a retryable error stays queued for the next export.
+export_batch(Data=#data{batch=Batch}) when map_size(Batch) =:= 0 ->
+    report_dropped(Data);
+export_batch(Data=#data{exporter=Exporter,
+                        resource=Resource,
+                        config=Config,
+                        batch=Batch,
+                        queued=Queued,
+                        dropped=Dropped}) ->
+    case export(Exporter, Resource, Batch, Config) of
+        failed_retryable ->
+            report_dropped(Data);
+        failed_not_retryable ->
+            report_dropped(Data#data{batch=#{}, queued=0, dropped=Dropped + Queued});
+        _ ->
+            report_dropped(Data#data{batch=#{}, queued=0})
+    end.
+
+report_dropped(Data=#data{dropped=0}) ->
+    Data;
+report_dropped(Data=#data{dropped=Dropped}) ->
+    ?LOG_WARNING("OpenTelemetry log handler dropped ~b log records", [Dropped]),
+    Data#data{dropped=0}.
 
 init_exporter(ExporterConfig) ->
     case otel_exporter:init(ExporterConfig) of
@@ -274,13 +293,13 @@ init_exporter(ExporterConfig) ->
     end.
 
 export(undefined, _, _, _) ->
-    true;
+    ok;
 export(Exporter, Resource, Batch, Config) ->
-    %% don't let a exporter exception crash us
-    %% and return true if exporter failed
-    try
-        otel_exporter_logs:export(Exporter, {Batch, Config}, Resource)
-            =:= failed_not_retryable
+    try otel_exporter_logs:export(Exporter, {Batch, Config}, Resource) of
+        Result when Result =:= ok; Result =:= success; Result =:= failed_retryable ->
+            Result;
+        _ ->
+            failed_not_retryable
     catch
         Kind:Reason:StackTrace ->
             ?LOG_WARNING(#{source => exporter,
@@ -289,7 +308,7 @@ export(Exporter, Resource, Batch, Config) ->
                            reason => Reason,
                            exporter => Exporter,
                            stacktrace => StackTrace}, #{report_cb => fun ?MODULE:report_cb/1}),
-            true
+            failed_not_retryable
     end.
 
 %% logger format functions

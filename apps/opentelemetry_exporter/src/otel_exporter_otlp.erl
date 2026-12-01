@@ -25,6 +25,12 @@
          merge_with_environment/8]).
 
 -include_lib("kernel/include/logger.hrl").
+-include_lib("grpcbox/include/grpcbox.hrl").
+
+-define(REQUEST_TIMEOUT_MS, 10000).
+-define(MAX_ATTEMPTS, 5).
+-define(INITIAL_BACKOFF_MS, 1000).
+-define(MAX_BACKOFF_MS, 5000).
 
 -define(DEFAULT_HTTP_PORT, 4318).
 -define(DEFAULT_HTTP_ENDPOINTS, [#{host => "localhost",
@@ -186,34 +192,75 @@ export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->
             gzip -> {[{"content-encoding", "gzip"} | Headers], zlib:gzip(Body)};
             _ -> {Headers, Body}
         end,
+    retry(fun() -> post(Address, NewHeaders, NewBody, SSLOptions, HttpcProfile) end).
 
-    case httpc:request(post, {Address, NewHeaders, "application/x-protobuf", NewBody},
-                       [{ssl, SSLOptions}], [], HttpcProfile) of
+post(Address, Headers, Body, SSLOptions, HttpcProfile) ->
+    case httpc:request(post, {Address, Headers, "application/x-protobuf", Body},
+                       [{ssl, SSLOptions}, {timeout, ?REQUEST_TIMEOUT_MS}], [], HttpcProfile) of
         {ok, {{_, Code, _}, _, _}} when Code >= 200 andalso Code =< 202 ->
             ok;
         {ok, {{_, Code, _}, _, Message}} ->
             ?LOG_INFO("error response from service exported to status=~p ~s",
                       [Code, Message]),
-            error;
+            http_failure(Code);
         {error, Reason} ->
             ?LOG_INFO("client error exporting ~p", [Reason]),
-            error
+            failed_retryable
     end.
 
 export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel) ->
-    GrpcCtx1 = grpcbox_metadata:append_to_outgoing_ctx(GrpcCtx, Metadata),
-    case GrpcServiceModule:export(GrpcCtx1, Request, #{channel => Channel}) of
+    retry(fun() ->
+                  GrpcCtx1 = grpcbox_metadata:append_to_outgoing_ctx(
+                               ctx:with_deadline_after(GrpcCtx, ?REQUEST_TIMEOUT_MS, millisecond),
+                               Metadata),
+                  call_grpc(GrpcServiceModule, GrpcCtx1, Request, Channel)
+          end).
+
+call_grpc(GrpcServiceModule, GrpcCtx, Request, Channel) ->
+    case GrpcServiceModule:export(GrpcCtx, Request, #{channel => Channel}) of
         {ok, _Response, _ResponseMetadata} ->
             ok;
         {error, {Status, Message}, _} ->
             ?LOG_INFO("OTLP grpc export failed with GRPC status ~s : ~s", [Status, Message]),
-            error;
+            grpc_failure(Status);
         {http_error, {Status, _}, _} ->
             ?LOG_INFO("OTLP grpc export failed with HTTP status code ~s", [Status]),
-            error;
+            http_failure(Status);
         {error, Reason} ->
             ?LOG_INFO("OTLP grpc export failed with error: ~p", [Reason]),
-            error
+            failed_retryable
+    end.
+
+%% The retryable responses listed by the OTLP specification's failure section.
+%% grpcbox reports the HTTP/2 `:status' header as a binary.
+http_failure(Code) when is_binary(Code) ->
+    http_failure(binary_to_integer(Code));
+http_failure(Code) when Code =:= 429; Code =:= 502; Code =:= 503; Code =:= 504 ->
+    failed_retryable;
+http_failure(_Code) ->
+    failed_not_retryable.
+
+grpc_failure(Status) when Status =:= ?GRPC_STATUS_CANCELLED;
+                          Status =:= ?GRPC_STATUS_DEADLINE_EXCEEDED;
+                          Status =:= ?GRPC_STATUS_ABORTED;
+                          Status =:= ?GRPC_STATUS_OUT_OF_RANGE;
+                          Status =:= ?GRPC_STATUS_UNAVAILABLE;
+                          Status =:= ?GRPC_STATUS_DATA_LOSS ->
+    failed_retryable;
+grpc_failure(_Status) ->
+    failed_not_retryable.
+
+%% Exponential backoff with jitter, with the OpenTelemetry Java SDK's defaults.
+retry(Request) ->
+    retry(Request, 1, ?INITIAL_BACKOFF_MS).
+
+retry(Request, Attempt, Backoff) ->
+    case Request() of
+        failed_retryable when Attempt < ?MAX_ATTEMPTS ->
+            timer:sleep(Backoff * (80 + rand:uniform(41) - 1) div 100),
+            retry(Request, Attempt + 1, min(Backoff * 3 div 2, ?MAX_BACKOFF_MS));
+        Result ->
+            Result
     end.
 
 grpcbox_endpoints(Endpoints) ->

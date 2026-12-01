@@ -8,6 +8,9 @@
 -eqwalizer({nowarn_function, force_flush_with_empty_batch/1}).
 -eqwalizer({nowarn_function, logged_and_observed_time/1}).
 -eqwalizer({nowarn_function, caller_observed_time_is_kept/1}).
+-eqwalizer({nowarn_function, failed_exports_keep_or_drop_the_batch/1}).
+-eqwalizer({nowarn_function, full_queue_drops_and_reports/1}).
+-eqwalizer({nowarn_function, removing_the_handler_exports_the_batch/1}).
 
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("common_test/include/ct.hrl").
@@ -18,7 +21,10 @@ all() ->
      force_flush_with_empty_batch,
      force_flush_unknown_handler,
      logged_and_observed_time,
-     caller_observed_time_is_kept].
+     caller_observed_time_is_kept,
+     failed_exports_keep_or_drop_the_batch,
+     full_queue_drops_and_reports,
+     removing_the_handler_exports_the_batch].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -179,10 +185,79 @@ flush() ->
         0 -> ok
     end.
 
+%% A batch whose export fails with a retryable error is exported again with
+%% the logs that arrived since; one that fails otherwise is dropped and the
+%% drop is logged.
+failed_exports_keep_or_drop_the_batch(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => info,
+                              exporter => {?MODULE, {replies, self()}},
+                              scheduled_delay_ms => 100}),
+    try
+        logger:log(info, <<"first">>),
+        ?assertEqual([<<"first">>], export_replying(failed_retryable)),
+        logger:log(info, <<"second">>),
+        ?assertEqual([<<"first">>, <<"second">>], export_replying(ok)),
+        logger:log(info, <<"third">>),
+        ?assertEqual([<<"third">>], export_replying(failed_not_retryable)),
+        ?assertEqual([<<"OpenTelemetry log handler dropped 1 log records">>], export_replying(ok))
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+full_queue_drops_and_reports(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => info,
+                              exporter => {?MODULE, {replies, self()}},
+                              max_queue_size => 2,
+                              scheduled_delay_ms => 500}),
+    try
+        [logger:log(info, Body) || Body <- [<<"1">>, <<"2">>, <<"3">>, <<"4">>]],
+        ?assertEqual([<<"1">>, <<"2">>], export_replying(ok)),
+        ?assertEqual([<<"OpenTelemetry log handler dropped 2 log records">>], export_replying(ok))
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+removing_the_handler_exports_the_batch(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => info,
+                              exporter => {?MODULE, {replies, self()}},
+                              scheduled_delay_ms => 60000}),
+    logger:log(info, <<"buffered">>),
+    Remover = spawn_link(fun() -> ok = logger:remove_handler(HandlerId) end),
+    ?assertEqual([<<"buffered">>], export_replying(ok)),
+    unlink(Remover).
+
+export_replying(Result) ->
+    receive
+        {export, Exporter, {Batch, _HandlerConfig}} ->
+            Exporter ! {export_result, Result},
+            lists:sort([body(Msg) || Events <- maps:values(Batch),
+                                     #{msg := Msg} <- Events])
+    after
+        5000 -> ct:fail(no_export)
+    end.
+
+body({string, Body}) ->
+    Body;
+body({Format, Args}) ->
+    iolist_to_binary(io_lib:format(Format, Args)).
+
 %% --- otel_exporter test double (logs signal) ---
 init({logs, Pid}) ->
-    {ok, Pid}.
+    {ok, Pid};
+init({replies, Pid}) ->
+    {ok, {replies, Pid}}.
 
+export(Logs, _Resource, {replies, Pid}) ->
+    Pid ! {export, self(), Logs},
+    receive
+        {export_result, Result} -> Result
+    end;
 export(Logs, _Resource, Pid) ->
     Pid ! {logs, Logs},
     ok.

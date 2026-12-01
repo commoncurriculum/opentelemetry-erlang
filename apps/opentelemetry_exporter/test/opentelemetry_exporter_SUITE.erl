@@ -18,7 +18,8 @@ all() ->
      {group, grpc}, {group, grpc_gzip}].
 
 groups() ->
-    [{functional, [], [configuration, span_round_trip, span_flags, ets_instrumentation_info, to_any_value_boolean, to_attributes]},
+    [{functional, [], [configuration, span_round_trip, span_flags, ets_instrumentation_info, to_any_value_boolean, to_attributes,
+                       http_export_retries]},
      {grpc, [], [verify_export]},
      {grpc_gzip, [], [verify_export]},
      {http_protobuf, [], [verify_export, user_agent]},
@@ -446,6 +447,57 @@ to_attributes(_Config) ->
                                      [#{value := {string_value,<<"hello">>}},
                                       #{value := {string_value,<<"there">>}}]}}},
                     key := <<"world">>}], lists:sort(Converted)).
+
+%% Retryable responses from the OTLP specification are retried until one
+%% succeeds or the attempts run out; any other failure is returned at once.
+http_export_retries(_Config) ->
+    {ok, _} = application:ensure_all_started(inets),
+    Cases = [{[503, 200], ok, 2},
+             {[429, 502, 504, 200], ok, 4},
+             {[503, 503, 503, 503, 503], failed_retryable, 5},
+             {[400], failed_not_retryable, 1},
+             {[500], failed_not_retryable, 1}],
+    [begin
+         Port = http_server(Statuses),
+         ?assertEqual(Result,
+                      otel_exporter_otlp:export_http("http://localhost:" ++ integer_to_list(Port) ++ "/v1/traces",
+                                                     [], <<>>, undefined, [], default)),
+         ?assertEqual(Statuses, served(Requests))
+     end || {Statuses, Result, Requests} <- Cases].
+
+http_server(Statuses) ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listen),
+    Test = self(),
+    spawn_link(fun() -> serve(Listen, Statuses, Test) end),
+    Port.
+
+serve(Listen, [], _Test) ->
+    gen_tcp:close(Listen);
+serve(Listen, [Status | Rest], Test) ->
+    {ok, Socket} = gen_tcp:accept(Listen),
+    ok = inet:setopts(Socket, [{packet, http_bin}]),
+    ok = read_headers(Socket),
+    Test ! {served, Status},
+    ok = gen_tcp:send(Socket, [<<"HTTP/1.1 ">>, integer_to_binary(Status),
+                               <<" Status\r\ncontent-length: 0\r\nconnection: close\r\n\r\n">>]),
+    ok = gen_tcp:close(Socket),
+    serve(Listen, Rest, Test).
+
+read_headers(Socket) ->
+    case gen_tcp:recv(Socket, 0, 5000) of
+        {ok, http_eoh} -> ok;
+        {ok, _} -> read_headers(Socket)
+    end.
+
+served(0) ->
+    [];
+served(Count) ->
+    receive
+        {served, Status} -> [Status | served(Count - 1)]
+    after
+        0 -> []
+    end.
 
 %% insert a couple spans and export to locally running otel collector
 verify_export(Config) ->
