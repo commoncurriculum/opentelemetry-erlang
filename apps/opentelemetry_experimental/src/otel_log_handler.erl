@@ -81,8 +81,14 @@ start_link(RegName, Config) ->
 -spec adding_handler(Config) -> {ok, Config} | {error, Reason} when
       Config :: config(),
       Reason :: term().
-adding_handler(#{id := Id,
-                 module := Module}=Config) ->
+adding_handler(Config) ->
+    case invalid_settings(Config) of
+        [] -> start_handler(Config);
+        Invalid -> {error, {invalid_config, Invalid}}
+    end.
+
+start_handler(#{id := Id,
+                module := Module}=Config) ->
     RegName = ?name_to_reg_name(Module, Id),
     Config1 = Config#{regname => RegName,
                       queue_counts => atomics:new(3, [])},
@@ -141,16 +147,27 @@ force_flush(HandlerId, Timeout) ->
       Config :: config(),
       Reason :: term().
 changing_config(_SetOrUpdate, OldConfig=#{regname := RegName, pid := Pid, queue_counts := QueueCounts}, NewConfig) ->
-    case maps:get(exporter, NewConfig, undefined) =:= maps:get(exporter, OldConfig, undefined) of
-        true ->
+    case {invalid_settings(NewConfig),
+          maps:get(exporter, NewConfig, undefined) =:= maps:get(exporter, OldConfig, undefined)} of
+        {[_ | _]=Invalid, _} ->
+            {error, {invalid_config, Invalid}};
+        {[], true} ->
             Config = NewConfig#{regname => RegName,
                                 pid => Pid,
                                 queue_counts => QueueCounts},
             gen_statem:cast(Pid, {changing_config, Config}),
             {ok, Config};
-        false ->
+        {[], false} ->
             {error, {cannot_change, exporter}}
     end.
+
+%% These are only used once the process is running, where a bad value crashes it after logger has
+%% already accepted the config.
+invalid_settings(Config) ->
+    [Setting || Setting={_Key, Value} <- maps:to_list(maps:with([scheduled_delay_ms,
+                                                                  max_queue_size,
+                                                                  max_export_batch_size], Config)),
+                not (is_integer(Value) andalso Value > 0)].
 
 %%%-----------------------------------------------------------------
 %%% Handler being removed

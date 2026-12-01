@@ -43,6 +43,8 @@
 %%   </li>
 %%   <li>
 %%     `otlp_compression': Compression type to use, supported values: `gzip'. Defaults to no compression.
+%%   </li>
+%%   <li>
 %%     `otlp_timeout' and `otlp_logs_timeout': Milliseconds each export may take, or `infinity'. Defaults to 10000.
 %%   </li>
 %%   <li>

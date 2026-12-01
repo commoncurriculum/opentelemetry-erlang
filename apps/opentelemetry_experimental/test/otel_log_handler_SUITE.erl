@@ -50,7 +50,8 @@ all() ->
      the_default_exporter_exports_logs,
      a_new_grpc_exporter_exports_at_once,
      restarted_exporters_reuse_their_httpc_profile_names,
-     the_logs_protocol_variable_is_read].
+     the_logs_protocol_variable_is_read,
+     invalid_settings_are_refused].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -753,6 +754,28 @@ the_logs_protocol_variable_is_read(_Config) ->
         ok = otel_exporter_logs_otlp:shutdown(Exporter)
     after
         os:unsetenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL")
+    end.
+
+invalid_settings_are_refused(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    Invalid = [{scheduled_delay_ms, -1}, {scheduled_delay_ms, 1.5}, {max_queue_size, "10"},
+               {max_export_batch_size, 0}],
+    [?assertMatch({error, {handler_not_added, {invalid_config, [Setting]}}},
+                  add_handler(HandlerId, maps:from_list([Setting]))) || Setting <- Invalid],
+    ?assertEqual({error, {not_found, HandlerId}}, logger:get_handler_config(HandlerId)),
+    ok = add_handler(HandlerId, #{level => warning, exporter => {?MODULE, {logs, self()}}}),
+    try
+        Pid = handler_pid(HandlerId),
+        [?assertMatch({error, {invalid_config, [{Key, Value}]}},
+                      logger:update_handler_config(HandlerId, Key, Value)) || {Key, Value} <- Invalid],
+        timer:sleep(100),
+        ?assert(is_process_alive(Pid)),
+        emit(warning, <<"still exporting">>),
+        ok = otel_log_handler:force_flush(HandlerId),
+        receive {logs, Logs} -> ?assertEqual([<<"still exporting">>], bodies(Logs))
+        after 5000 -> ct:fail(no_export) end
+    after
+        _ = logger:remove_handler(HandlerId)
     end.
 
 bodies(Logs) ->
