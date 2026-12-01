@@ -174,7 +174,7 @@ removing_handler(#{regname := RegName, pid := Pid, queue_counts := QueueCounts})
 -spec log(LogEvent, Config) -> ok when
       LogEvent :: logger:log_event(),
       Config :: config().
-log(#{meta := #{domain := [?MODULE]}}, _Config) ->
+log(#{meta := #{?MODULE := true}}, _Config) ->
     ok;
 log(LogEvent=#{meta := Metadata}, Config=#{pid := Pid, queue_counts := QueueCounts}) ->
     case atomics:get(QueueCounts, ?LIFECYCLE) of
@@ -228,7 +228,7 @@ filter_config(Config) ->
 
 init([_RegName, Config=#{queue_counts := QueueCounts}]) ->
     process_flag(trap_exit, true),
-    logger:update_process_metadata(#{domain => [?MODULE]}),
+    logger:update_process_metadata(#{?MODULE => true}),
 
     Resource = otel_resource_detector:get_resource(),
 
@@ -381,7 +381,7 @@ report_dropped(QueueCounts) ->
             ok;
         Dropped ->
             ?LOG_WARNING("OpenTelemetry log handler dropped ~b log records", [Dropped],
-                         #{domain => [?MODULE]})
+                         #{?MODULE => true})
     end.
 
 export(undefined, _, _, _) ->

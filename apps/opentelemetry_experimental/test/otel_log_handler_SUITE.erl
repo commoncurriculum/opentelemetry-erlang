@@ -43,7 +43,8 @@ all() ->
      other_config_changes_do_not_delay_the_timed_export,
      the_export_interval_can_be_changed,
      the_exporter_cannot_be_changed,
-     removing_an_http_handler_stops_its_httpc_profile].
+     removing_an_http_handler_stops_its_httpc_profile,
+     exporters_in_one_process_keep_their_own_httpc_profiles].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -666,6 +667,19 @@ removing_an_http_handler_stops_its_httpc_profile(_Config) ->
     receive {'DOWN', Ref, process, Pid, _} -> ok after 5000 -> ct:fail(handler_still_running) end,
     ?assertEqual([], HttpcProfiles() -- Before).
 
+exporters_in_one_process_keep_their_own_httpc_profiles(_Config) ->
+    HttpcProfiles = fun() -> [P || {httpc, P} <- inets:services()] end,
+    Opts = #{protocol => http_protobuf, endpoints => ["http://localhost:4318"]},
+    Before = HttpcProfiles(),
+    {ok, First} = otel_exporter_logs_otlp:init(Opts),
+    [FirstProfile] = HttpcProfiles() -- Before,
+    {ok, Second} = otel_exporter_logs_otlp:init(Opts),
+    [SecondProfile] = HttpcProfiles() -- [FirstProfile | Before],
+    ok = otel_exporter_logs_otlp:shutdown(First),
+    ?assertEqual([SecondProfile], HttpcProfiles() -- Before),
+    ok = otel_exporter_logs_otlp:shutdown(Second),
+    ?assertEqual([], HttpcProfiles() -- Before).
+
 bodies(Logs) ->
     {Batch, _HandlerConfig} = Logs,
     lists:sort([body(Msg) || Events <- maps:values(Batch), #{msg := Msg} <- Events]).
@@ -711,8 +725,10 @@ flush() ->
     end.
 
 %% --- logger handler that forwards the log handler's drop reports to the test process ---
+%% Kernel's default handler stops events whose domain is not under [otp], so the report carries none.
 log(#{msg := {"OpenTelemetry log handler dropped ~b log records", [Dropped]},
-      meta := #{domain := [otel_log_handler]}}, #{config := #{test_pid := Pid}}) ->
+      meta := Meta = #{otel_log_handler := true}}, #{config := #{test_pid := Pid}})
+  when not is_map_key(domain, Meta) ->
     Pid ! {drop_report, Dropped};
 log(_LogEvent, _Config) ->
     ok.

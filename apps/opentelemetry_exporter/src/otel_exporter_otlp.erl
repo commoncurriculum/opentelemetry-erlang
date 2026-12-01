@@ -165,25 +165,18 @@ init(Opts) ->
                         protocol => http_json}}
     end.
 
-%% use a unique httpc profile per exporter
+%% Each exporter gets its own httpc profile, so shutting one down never stops another's.
 start_httpc(Opts) ->
-    HttpcProfile = list_to_atom(lists:concat([?MODULE, "_", erlang:pid_to_list(self())])),
-
-    case httpc:info(HttpcProfile) of
-        {error, {not_started, _}} ->
-            %% by default use inet6fb4 which will try ipv6 and then fallback to ipv4 if it fails
-            HttpcOptions0 = lists:usort(maps:get(httpc_options, Opts, [])),
-            HttpcOptions = case lists:keymember(ipfamily, 1, HttpcOptions0) of
-                               true -> HttpcOptions0;
-                               false -> lists:sort([{ipfamily, inet6fb4} | HttpcOptions0])
-                           end,
-            %% can't use `stand_alone' because then `httpc:info(Profile)' would fail
-            {ok, Pid} = inets:start(httpc, [{profile, HttpcProfile}]),
-            ok = httpc:set_options(HttpcOptions, Pid);
-        _ ->
-            %% profile already started
-            ok
-    end,
+    HttpcProfile = list_to_atom(lists:concat([?MODULE, "_", erlang:pid_to_list(self()), "_",
+                                              erlang:unique_integer([positive])])),
+    %% by default use inet6fb4 which will try ipv6 and then fallback to ipv4 if it fails
+    HttpcOptions0 = lists:usort(maps:get(httpc_options, Opts, [])),
+    HttpcOptions = case lists:keymember(ipfamily, 1, HttpcOptions0) of
+                       true -> HttpcOptions0;
+                       false -> lists:sort([{ipfamily, inet6fb4} | HttpcOptions0])
+                   end,
+    {ok, Pid} = inets:start(httpc, [{profile, HttpcProfile}]),
+    ok = httpc:set_options(HttpcOptions, Pid),
     HttpcProfile.
 
 %% The arities without a timeout are what opentelemetry_experimental 0.6.0 calls.
