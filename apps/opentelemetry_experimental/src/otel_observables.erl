@@ -29,36 +29,44 @@
 %% call each callback and associate the result with the Instruments it observes
 -spec run_callbacks(callbacks(), reference(), ets:table(), ets:table(), ets:table()) -> ok.
 run_callbacks(Callbacks, ReaderId, StreamTab, MetricsTab, ExemplarsTab) ->
-    lists:foreach(fun({Callback, CallbackArgs, Instruments})
-                        when is_list(Instruments) ->
-                          Ctx0 = otel_ctx:new(),
-                          {Results, Ctx} = ?with_ctx(Ctx0, fun() ->
-                                                                   Callback(CallbackArgs)
-                                                           end),
-                          handle_instruments_observations(Ctx,
-                                                          Results,
-                                                          Instruments,
-                                                          StreamTab,
-                                                          MetricsTab,
-                                                          ExemplarsTab,
-                                                          ReaderId);
-                     ({Callback, CallbackArgs, Instrument}) ->
-                          Ctx0 = otel_ctx:new(),
-                          {Results, Ctx} = ?with_ctx(Ctx0, fun() ->
-                                                                   Callback(CallbackArgs)
-                                                           end),
-                          %% when not a list of instruments it isn't expecting named observation
-                          %% results so we use handle_instrument instead of handle_instruments
-                          %% but we can't type that correctly so have to use a `fixme'
-                          handle_instrument_observations(Ctx,
-                                                         %% eqwalizer:fixme can maybe do better typing
-                                                         Results,
-                                                         Instrument,
-                                                         StreamTab,
-                                                         MetricsTab,
-                                                         ExemplarsTab,
-                                                         ReaderId)
+    lists:foreach(fun({Callback, CallbackArgs, Instruments}) ->
+                          case observe(Callback, CallbackArgs) of
+                              {ok, Results, Ctx} when is_list(Instruments) ->
+                                  handle_instruments_observations(Ctx,
+                                                                  Results,
+                                                                  Instruments,
+                                                                  StreamTab,
+                                                                  MetricsTab,
+                                                                  ExemplarsTab,
+                                                                  ReaderId);
+                              {ok, Results, Ctx} ->
+                                  %% when not a list of instruments it isn't expecting named observation
+                                  %% results so we use handle_instrument instead of handle_instruments
+                                  %% but we can't type that correctly so have to use a `fixme'
+                                  handle_instrument_observations(Ctx,
+                                                                 %% eqwalizer:fixme can maybe do better typing
+                                                                 Results,
+                                                                 Instruments,
+                                                                 StreamTab,
+                                                                 MetricsTab,
+                                                                 ExemplarsTab,
+                                                                 ReaderId);
+                              error ->
+                                  ok
+                          end
                   end, Callbacks).
+
+%% A raising callback loses only its own observations, not the whole collection.
+observe(Callback, CallbackArgs) ->
+    try ?with_ctx(otel_ctx:new(), fun() -> Callback(CallbackArgs) end) of
+        {Results, Ctx} ->
+            {ok, Results, Ctx}
+    catch
+        Class:Reason:Stacktrace ->
+            ?LOG_WARNING("Metric callback ~p raised ~p:~p, skipping its observations~n~p",
+                         [Callback, Class, Reason, Stacktrace]),
+            error
+    end.
 
 %% lookup Streams for Instrument and aggregate each observation
 -spec handle_instrument_observations(otel_ctx:t(), [otel_instrument:observation()], otel_instrument:t(),

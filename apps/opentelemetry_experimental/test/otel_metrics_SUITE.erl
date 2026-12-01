@@ -119,7 +119,7 @@ all() ->
      multi_instrument_callback, multi_instrument_callback_macros,
      using_macros, float_counter, float_updown_counter, float_histogram,
      sync_filtered_attributes, async_filtered_attributes, delta_observable_counter,
-     bad_observable_return, default_resource, histogram_aggregation_options, advisory_params,
+     bad_observable_return, raising_observable_callback, default_resource, histogram_aggregation_options, advisory_params,
      sync_delta_histogram, async_cumulative_page_faults, async_delta_page_faults,
      async_attribute_removal, sync_cumulative_histogram, simple_fixed_exemplars,
      float_simple_fixed_exemplars, explicit_histogram_exemplars, trace_based_exemplars,
@@ -1390,6 +1390,29 @@ bad_observable_return(_Config) ->
     otel_meter_server:force_flush(),
 
     ?assertSumReceive(CounterName2, <<"observable counter 2 description">>, kb, [{8, #{}}]),
+
+    ok.
+
+raising_observable_callback(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter}, #{})),
+    ?assert(otel_meter_server:add_view(#{instrument_name => b_observable_counter}, #{})),
+
+    _ = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                             fun(_Args) -> error(callback_crashed) end,
+                                             [],
+                                             #{description => <<"raises">>, unit => kb}),
+    _ = otel_meter:create_observable_counter(Meter, b_observable_counter,
+                                             fun(_Args) -> [{8, #{}}] end,
+                                             [],
+                                             #{description => <<"observes">>, unit => kb}),
+
+    otel_meter_server:force_flush(),
+    ?assertSumReceive(b_observable_counter, <<"observes">>, kb, [{8, #{}}]),
+
+    otel_meter_server:force_flush(),
+    ?assertSumReceive(b_observable_counter, <<"observes">>, kb, [{8, #{}}]),
 
     ok.
 
