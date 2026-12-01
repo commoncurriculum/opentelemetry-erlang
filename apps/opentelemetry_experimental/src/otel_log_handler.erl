@@ -96,6 +96,7 @@ adding_handler(#{id := Id,
           modules  => [?MODULE]},
     case supervisor:start_child(opentelemetry_experimental_sup, ChildSpec) of
         {ok, Pid} ->
+            watch(Id, Pid, maps:get(queue_counts, Config1)),
             {ok, Config1#{pid => Pid}};
         {error, {Reason, Ch}} when is_tuple(Ch), element(1, Ch) == child ->
             {error, Reason};
@@ -175,8 +176,6 @@ removing_handler(#{regname := RegName, pid := Pid, queue_counts := QueueCounts})
       Config :: config().
 log(#{meta := #{domain := [?MODULE]}}, _Config) ->
     ok;
-log(_LogEvent, #{pid := Pid}) when Pid =:= self() ->
-    ok;
 log(LogEvent=#{meta := Metadata}, Config=#{pid := Pid, queue_counts := QueueCounts}) ->
     case atomics:get(QueueCounts, ?LIFECYCLE) of
         ?OPEN ->
@@ -229,6 +228,7 @@ filter_config(Config) ->
 
 init([_RegName, Config=#{queue_counts := QueueCounts}]) ->
     process_flag(trap_exit, true),
+    logger:update_process_metadata(#{domain => [?MODULE]}),
 
     Resource = otel_resource_detector:get_resource(),
 
@@ -254,10 +254,14 @@ handle_event(internal, init_exporter, _State, Data) ->
     {keep_state, with_exporter(Data)};
 handle_event({timeout, export_logs}, export_logs, _State, Data=#data{scheduled_delay_ms=SendInterval}) ->
     {keep_state, export_batch(Data), [{{timeout, export_logs}, SendInterval, export_logs}]};
-handle_event(cast, {changing_config, NewConfig}, _State, Data) ->
-    ScheduledDelay = maps:get(scheduled_delay_ms, NewConfig, ?DEFAULT_SCHEDULED_DELAY_MS),
-    {keep_state, Data#data{config=NewConfig, scheduled_delay_ms=ScheduledDelay},
-     [{{timeout, export_logs}, ScheduledDelay, export_logs}]};
+handle_event(cast, {changing_config, NewConfig}, _State, Data=#data{scheduled_delay_ms=ScheduledDelay}) ->
+    case maps:get(scheduled_delay_ms, NewConfig, ?DEFAULT_SCHEDULED_DELAY_MS) of
+        ScheduledDelay ->
+            {keep_state, Data#data{config=NewConfig}};
+        NewScheduledDelay ->
+            {keep_state, Data#data{config=NewConfig, scheduled_delay_ms=NewScheduledDelay},
+             [{{timeout, export_logs}, NewScheduledDelay, export_logs}]}
+    end;
 handle_event({call, From}, force_flush, _State, Data) ->
     {keep_state, export_batch(Data), [{reply, From, ok}]};
 handle_event({call, _From}, _Msg, _State, _Data) ->
@@ -269,26 +273,51 @@ handle_event(cast, close, _State, Data) ->
 handle_event(_, _, _, _) ->
     keep_state_and_data.
 
-%% Stopped by anything but `removing_handler', the process removes its handler so logger stops
-%% sending it records nobody will export. Once closing, logger sends no more, so the records
-%% already in the mailbox are exported; any cast after the drain is counted as dropped.
-terminate(_Reason, _State, Data=#data{queue_counts=QueueCounts, config=Config}) ->
-    case atomics:compare_exchange(QueueCounts, ?LIFECYCLE, ?OPEN, ?CLOSING) of
-        ok ->
-            HandlerId = maps:get(id, Config),
-            _ = spawn(fun() -> logger:remove_handler(HandlerId) end);
-        _ ->
-            ok
-    end,
+%% Once closing, logger sends no more, so the records already in the mailbox are exported.
+terminate(_Reason, _State, Data=#data{queue_counts=QueueCounts, config=#{id := HandlerId}}) ->
+    stop_receiving(HandlerId, QueueCounts),
     #data{exporter=Exporter} = export_batch(drain(Data)),
-    atomics:put(QueueCounts, ?LIFECYCLE, ?CLOSED),
-    count_dropped(QueueCounts, atomics:exchange(QueueCounts, ?QUEUED, 0)),
+    close(QueueCounts),
     try
         otel_exporter:shutdown(Exporter)
     catch
         _:_ ->
             ok
     end.
+
+%% A process killed outright never runs `terminate/3`, so a watcher does its part: the handler is
+%% removed and every record queued for the dead process is reported as dropped.
+watch(HandlerId, Pid, QueueCounts) ->
+    _ = spawn(fun() ->
+                      Ref = monitor(process, Pid),
+                      receive
+                          {'DOWN', Ref, process, Pid, _} ->
+                              case atomics:get(QueueCounts, ?LIFECYCLE) of
+                                  ?CLOSED ->
+                                      ok;
+                                  _ ->
+                                      stop_receiving(HandlerId, QueueCounts),
+                                      close(QueueCounts)
+                              end
+                      end
+              end),
+    ok.
+
+%% Stopped by anything but `removing_handler', the handler is removed so logger stops sending it
+%% records nobody will export.
+stop_receiving(HandlerId, QueueCounts) ->
+    case atomics:compare_exchange(QueueCounts, ?LIFECYCLE, ?OPEN, ?CLOSING) of
+        ok ->
+            _ = spawn(fun() -> logger:remove_handler(HandlerId) end),
+            ok;
+        _ ->
+            ok
+    end.
+
+%% Any record cast after this is counted as dropped by its caller.
+close(QueueCounts) ->
+    atomics:put(QueueCounts, ?LIFECYCLE, ?CLOSED),
+    count_dropped(QueueCounts, atomics:exchange(QueueCounts, ?QUEUED, 0)).
 
 %%
 

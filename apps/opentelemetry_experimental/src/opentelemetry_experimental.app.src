@@ -8,8 +8,8 @@
     stdlib,
     opentelemetry_api,
     opentelemetry_api_experimental,
-    opentelemetry,
-    opentelemetry_exporter
+    opentelemetry_exporter,
+    opentelemetry
    ]},
   {exclude_paths, ["rebar.lock"]},
   {env,[]},

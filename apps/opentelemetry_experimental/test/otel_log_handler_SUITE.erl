@@ -38,6 +38,9 @@ all() ->
      a_stopping_handler_process_does_not_block_logger_config_calls,
      a_caller_holding_a_removed_handlers_config_never_reaches_its_successor,
      logs_from_the_handler_process_are_not_exported,
+     logs_from_another_handlers_process_are_not_exported,
+     a_killed_handler_is_removed_and_its_logs_reported,
+     other_config_changes_do_not_delay_the_timed_export,
      the_export_interval_can_be_changed,
      the_exporter_cannot_be_changed,
      removing_an_http_handler_stops_its_httpc_profile].
@@ -565,6 +568,59 @@ logs_from_the_handler_process_are_not_exported(_Config) ->
     after
         _ = logger:remove_handler(HandlerId)
     end.
+
+logs_from_another_handlers_process_are_not_exported(_Config) ->
+    [First, Second] = Handlers = [?FUNCTION_NAME, list_to_atom(atom_to_list(?FUNCTION_NAME) ++ "_2")],
+    ok = add_handler(First, #{level => info, exporter => {?MODULE, {logging, self()}}, scheduled_delay_ms => 10}),
+    ok = add_handler(Second, #{level => info, exporter => {?MODULE, {logging, self()}}, scheduled_delay_ms => 10}),
+    try
+        emit(info, <<"app">>),
+        [receive
+             {logs, Logs} -> ?assertEqual([<<"app">>], bodies(Logs))
+         after
+             5000 -> ct:fail(no_export)
+         end || _ <- Handlers],
+        receive
+            {logs, More} -> ct:fail({exported_another_handlers_log, bodies(More)})
+        after
+            500 -> ok
+        end
+    after
+        [_ = logger:remove_handler(H) || H <- Handlers]
+    end.
+
+%% A kill skips terminate/3, so the logs the process held are lost and must be reported.
+a_killed_handler_is_removed_and_its_logs_reported(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => info, exporter => {?MODULE, {logs, self()}},
+                                  scheduled_delay_ms => 60000}),
+    [emit(info, Body) || Body <- [<<"1">>, <<"2">>, <<"3">>]],
+    exit(handler_pid(HandlerId), kill),
+    ?assertEqual(3, drop_report()),
+    ok = wait_until_removed(HandlerId, 250).
+
+other_config_changes_do_not_delay_the_timed_export(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => info, exporter => {?MODULE, {logs, self()}},
+                                  scheduled_delay_ms => 300}),
+    try
+        emit(info, <<"timed">>),
+        Updater = spawn_link(fun() -> update_level_every_50ms(HandlerId) end),
+        receive
+            {logs, Logs} -> ?assertEqual([<<"timed">>], bodies(Logs))
+        after
+            2000 -> ct:fail(timed_export_postponed)
+        end,
+        unlink(Updater),
+        exit(Updater, kill)
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+update_level_every_50ms(HandlerId) ->
+    ok = logger:update_handler_config(HandlerId, level, info),
+    timer:sleep(50),
+    update_level_every_50ms(HandlerId).
 
 the_export_interval_can_be_changed(_Config) ->
     HandlerId = ?FUNCTION_NAME,
