@@ -6,14 +6,19 @@
 -eqwalizer({nowarn_function, exports_logs_after_idle_interval/1}).
 -eqwalizer({nowarn_function, force_flush_exports_buffered_logs/1}).
 -eqwalizer({nowarn_function, force_flush_with_empty_batch/1}).
+-eqwalizer({nowarn_function, logged_and_observed_time/1}).
+-eqwalizer({nowarn_function, caller_observed_time_is_kept/1}).
 
+-include_lib("stdlib/include/assert.hrl").
 -include_lib("common_test/include/ct.hrl").
 
 all() ->
     [exports_logs_after_idle_interval,
      force_flush_exports_buffered_logs,
      force_flush_with_empty_batch,
-     force_flush_unknown_handler].
+     force_flush_unknown_handler,
+     logged_and_observed_time,
+     caller_observed_time_is_kept].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -104,6 +109,68 @@ force_flush_with_empty_batch(_Config) ->
 force_flush_unknown_handler(_Config) ->
     {error, {not_found, no_such_handler}} = otel_log_handler:force_flush(no_such_handler),
     {error, {not_otel_log_handler, logger_std_h}} = otel_log_handler:force_flush(default).
+
+%% The record carries the `time' set by the caller, and an observed time read
+%% during the `logger:log' call, not at export.
+logged_and_observed_time(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => info,
+                              exporter => {?MODULE, {logs, self()}},
+                              scheduled_delay_ms => 500}),
+    LoggedTime = 1700000000123456,
+    Msg = <<"observed time log line">>,
+
+    Before = os:system_time(nanosecond),
+    logger:log(info, Msg, #{time => LoggedTime}),
+    After = os:system_time(nanosecond),
+
+    try
+        receive
+            {logs, {Batch, HandlerConfig}} ->
+                #{resource_logs := [#{scope_logs := ScopeLogs}]} =
+                    otel_otlp_logs:to_proto(Batch, otel_resource:create([]), HandlerConfig),
+                [#{time_unix_nano := TimeNano,
+                   observed_time_unix_nano := ObservedTime,
+                   attributes := Attributes}] =
+                    [R || #{log_records := Rs} <- ScopeLogs,
+                          R=#{body := #{value := {string_value, B}}} <- Rs,
+                          B =:= Msg],
+                ?assertEqual(LoggedTime * 1000, TimeNano),
+                ?assert(Before =< ObservedTime andalso ObservedTime =< After),
+                ?assertEqual([], [A || A=#{key := <<"otel_observed_time">>} <- Attributes])
+        after
+            5000 -> ct:fail(no_export)
+        end
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+%% A caller that sets `otel_observed_time' keeps its own value.
+caller_observed_time_is_kept(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = logger:add_handler(HandlerId, otel_log_handler,
+                            #{level => info,
+                              exporter => {?MODULE, {logs, self()}},
+                              scheduled_delay_ms => 500}),
+    ObservedTime = 1700000000123456789,
+    Msg = <<"caller observed time log line">>,
+    logger:log(info, Msg, #{otel_observed_time => ObservedTime}),
+    try
+        receive
+            {logs, {Batch, HandlerConfig}} ->
+                #{resource_logs := [#{scope_logs := ScopeLogs}]} =
+                    otel_otlp_logs:to_proto(Batch, otel_resource:create([]), HandlerConfig),
+                [#{observed_time_unix_nano := ObservedTime}] =
+                    [R || #{log_records := Rs} <- ScopeLogs,
+                          R=#{body := #{value := {string_value, B}}} <- Rs,
+                          B =:= Msg]
+        after
+            5000 -> ct:fail(no_export)
+        end
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
 
 flush() ->
     receive

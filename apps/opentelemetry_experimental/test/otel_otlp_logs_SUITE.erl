@@ -27,7 +27,23 @@ all() ->
      code_location_as_semconv_attributes,
      span_ctx_metadata_not_attributes,
      non_chardata_file_kept,
-     severity_text_is_the_logger_level].
+     severity_text_is_the_logger_level,
+     missing_times].
+
+%% An event without `time' leaves the source time out, and one without
+%% `otel_observed_time' gets an observed time when it is encoded.
+missing_times(_Config) ->
+    LogEvent = #{level => info, msg => {string, "hello"}, meta => #{}},
+    Scope = #instrumentation_scope{name = <<"test_scope">>,
+                                   version = <<"1.0.0">>},
+    Before = os:system_time(nanosecond),
+    #{resource_logs :=
+          [#{scope_logs := [#{log_records := [LogRecord]}]}]} =
+        otel_otlp_logs:to_proto(#{Scope => [LogEvent]},
+                                otel_resource:create([]), #{}),
+    ?assertNot(maps:is_key(time_unix_nano, LogRecord)),
+    #{observed_time_unix_nano := ObservedTime} = LogRecord,
+    ?assert(Before =< ObservedTime).
 
 %% ids set by `otel_span:hex_span_ctx/1' are lowercase hex binaries and
 %% must be decoded to the raw bytes the OTLP LogRecord expects

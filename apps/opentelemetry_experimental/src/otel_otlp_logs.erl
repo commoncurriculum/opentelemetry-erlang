@@ -66,8 +66,7 @@ logs_by_scope(ScopeLogs, Config) ->
 
 log_record(#{level := Level,
              msg := Body,
-             meta := Metadata=#{time := ObservedTime}}, Config) ->
-    Time = opentelemetry:timestamp(),
+             meta := Metadata}, Config) ->
     SeverityNumber = level_to_severity(Level),
     Body1 = case format_msg(Body, Metadata, Config) of
                 S when ?IS_STRING(S) ->
@@ -81,23 +80,31 @@ log_record(#{level := Level,
                 M ->
                     M
             end,
-    {LogRecord, Metadata1} = correlation_fields(Metadata),
+    {CorrelationFields, Metadata1} = correlation_fields(Metadata),
     Attributes = maps:fold(fun code_attribute/3, #{},
-                           maps:without([gl, time, report_cb], Metadata1)),
+                           maps:without([gl, time, report_cb, otel_observed_time], Metadata1)),
     Attributes1 = maps:fold(fun(K, V, Acc) ->
                                     [#{key => otel_otlp_common:to_binary(K),
                                        value => otel_otlp_common:to_any_value(V)} | Acc]
                             end, [], Attributes),
     DroppedAttributesCount = maps:size(Attributes) - length(Attributes1),
-    LogRecord#{time_unix_nano          => opentelemetry:timestamp_to_nano(Time),
-               observed_time_unix_nano => erlang:convert_time_unit(ObservedTime, microsecond, nanosecond),
-               severity_number         => SeverityNumber,
+    LogRecord = maps:merge(CorrelationFields, event_time(Metadata)),
+    LogRecord#{observed_time_unix_nano =>
+                   maps:get(otel_observed_time, Metadata, os:system_time(nanosecond)),
+               severity_number        => SeverityNumber,
                severity_text           => atom_to_binary(Level, utf8),
                body                    => otel_otlp_common:to_any_value(Body1),
                attributes              => Attributes1,
                dropped_attributes_count => DroppedAttributesCount,
                flags                   => maps:get(flags, LogRecord, 0)
               }.
+
+%% Without a source time the field is left out, and receivers use the
+%% observed time. `time' is in microseconds.
+event_time(#{time := Time}) when is_integer(Time) ->
+    #{time_unix_nano => erlang:convert_time_unit(Time, microsecond, nanosecond)};
+event_time(_Metadata) ->
+    #{}.
 
 %% Metadata that doesn't fit its semantic convention stays under its own key.
 code_attribute(mfa, {Module, Function, Arity}, Acc)
