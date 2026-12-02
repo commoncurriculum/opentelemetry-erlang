@@ -109,18 +109,18 @@
 
 %% I think these have warnings because the new view function is ignored
 %% which is because it calls functions that use matchspecs in record defs
--dialyzer({nowarn_function, add_view_/9}).
+-dialyzer({nowarn_function, add_view_/8}).
 -dialyzer({nowarn_function, new_view/1}).
 
 -spec start_link(atom(), atom(), otel_resource:t(), otel_configuration:t()) -> {ok, pid()} | ignore | {error, term()}.
 start_link(Name, RegName, Resource, Config) ->
     gen_server:start_link({local, RegName}, ?MODULE, [Name, RegName, Resource, Config], []).
 
--spec add_instrument(otel_instrument:t()) -> boolean().
+-spec add_instrument(otel_instrument:t()) -> ok.
 add_instrument(Instrument) ->
     add_instrument(?GLOBAL_METER_PROVIDER_REG_NAME, Instrument).
 
--spec add_instrument(atom(), otel_instrument:t()) -> boolean().
+-spec add_instrument(atom(), otel_instrument:t()) -> ok.
 add_instrument(Provider, Instrument) ->
     gen_server:call(Provider, {add_instrument, Instrument}).
 
@@ -137,11 +137,11 @@ get_readers() ->
 get_readers(Provider) ->
     gen_server:call(Provider, get_readers).
 
--spec register_callback([otel_instrument:t()], otel_instrument:callback(), otel_instrument:callback_args()) -> boolean().
+-spec register_callback([otel_instrument:t()], otel_instrument:callback(), otel_instrument:callback_args()) -> ok.
 register_callback(Instruments, Callback, CallbackArgs) ->
     register_callback(?GLOBAL_METER_PROVIDER_REG_NAME, Instruments, Callback, CallbackArgs).
 
--spec register_callback(atom(), [otel_instrument:t()], otel_instrument:callback(), otel_instrument:callback_args()) -> boolean().
+-spec register_callback(atom(), [otel_instrument:t()], otel_instrument:callback(), otel_instrument:callback_args()) -> ok.
 register_callback(Provider, Instruments, Callback, CallbackArgs) ->
     gen_server:call(Provider, {register_callback, Instruments, Callback, CallbackArgs}).
 
@@ -236,13 +236,10 @@ handle_call({add_metric_reader, ReaderId, ReaderPid, DefaultAggregationMapping, 
                            ReaderPid,
                            DefaultAggregationMapping,
                            Temporality),
-    Readers1 = [Reader | Readers],
 
-    %% create Streams entries for existing View/Instrument
-    %% matches for the new Reader
-    _ = update_streams(InstrumentsTab, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Views, Readers1, ExemplarsEnabled, ExemplarFilter),
+    _ = update_streams(InstrumentsTab, StreamsTab, MetricsTab, ExemplarsTab, Views, [Reader], ExemplarsEnabled, ExemplarFilter),
 
-    {reply, {CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Resource, Producers}, State#state{readers=Readers1}};
+    {reply, {CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Resource, Producers}, State#state{readers=[Reader | Readers]}};
 handle_call(resource, _From, State=#state{resource=Resource}) ->
     {reply, Resource, State};
 handle_call({add_instrument, Instrument}, _From, State=#state{readers=Readers,
@@ -256,9 +253,8 @@ handle_call({add_instrument, Instrument}, _From, State=#state{readers=Readers,
                                                               exemplar_filter=ExemplarFilter}) ->
     _ = add_instrument_(InstrumentsTab, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Instrument, Views, Readers, ExemplarsEnabled, ExemplarFilter),
     {reply, ok, State};
-handle_call({register_callback, Instruments, Callback, CallbackArgs}, _From, State=#state{readers=Readers,
-                                                                                          callbacks_tab=CallbacksTab}) ->
-    _ = register_callback_(CallbacksTab, Instruments, Callback, CallbackArgs, Readers),
+handle_call({register_callback, Instruments, Callback, CallbackArgs}, _From, State=#state{callbacks_tab=CallbacksTab}) ->
+    true = otel_metrics_tables:insert_callback(CallbacksTab, Callback, CallbackArgs, Instruments),
     {reply, ok, State};
 handle_call({get_meter, Name, Vsn, SchemaUrl}, _From, State=#state{shared_meter=Meter}) ->
     Scope = opentelemetry:instrumentation_scope(Name, Vsn, SchemaUrl),
@@ -270,10 +266,9 @@ handle_call({get_meter, Scope}, _From, State=#state{shared_meter=Meter}) ->
              Meter#meter{instrumentation_scope=Scope}}, State};
 handle_call({add_view, Name, Criteria, Config}, _From, State=#state{views=Views,
                                                                     instruments_tab=InstrumentsTab,
-                                                                    callbacks_tab=CallbacksTab,
                                                                     streams_tab=StreamsTab,
                                                                     readers=Readers}) ->
-    add_view_(Name, Criteria, Config, InstrumentsTab, CallbacksTab, StreamsTab, Readers, Views, State);
+    add_view_(Name, Criteria, Config, InstrumentsTab, StreamsTab, Readers, Views, State);
 handle_call(force_flush, From, State=#state{readers=Readers}) ->
     %% Exports can outlast any call timeout, so they run outside the server, which stays free
     %% for instruments and views to be added meanwhile.
@@ -300,14 +295,14 @@ code_change(State) ->
 
 %%
 
-add_view_(Name, Criteria, Config, InstrumentsTab, CallbacksTab, StreamsTab, Readers, Views, State=#state{metrics_tab=MetricsTab,
-                                                                                                        exemplars_tab=ExemplarsTab,
-                                                                                                        exemplars_enabled=ExemplarsEnabled,
-                                                                                                        exemplar_filter=ExemplarFilter}) ->
+add_view_(Name, Criteria, Config, InstrumentsTab, StreamsTab, Readers, Views, State=#state{metrics_tab=MetricsTab,
+                                                                                          exemplars_tab=ExemplarsTab,
+                                                                                          exemplars_enabled=ExemplarsEnabled,
+                                                                                          exemplar_filter=ExemplarFilter}) ->
     case otel_view:new(Name, Criteria, Config) of
         {ok, NewView} ->
             Views1 = [NewView | Views],
-            _ = update_streams(InstrumentsTab, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Views1, Readers, ExemplarsEnabled, ExemplarFilter),
+            _ = update_streams(InstrumentsTab, StreamsTab, MetricsTab, ExemplarsTab, Views1, Readers, ExemplarsEnabled, ExemplarFilter),
             {reply, true, State#state{views=Views1}};
         {error, named_wildcard_view} ->
             {reply, false, State}
@@ -335,18 +330,24 @@ add_instrument_(InstrumentsTab, CallbacksTab, StreamsTab, MetricsTab, ExemplarsT
                                        name=Name}, Views, Readers, ExemplarsEnabled, ExemplarFilter) ->
     case otel_metrics_tables:insert_instrument(InstrumentsTab, Meter, Name, Instrument) of
         true ->
-            update_streams_(Instrument, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Views, Readers, ExemplarsEnabled, ExemplarFilter);
+            insert_instrument_callback(CallbacksTab, Instrument),
+            update_streams_(Instrument, StreamsTab, MetricsTab, ExemplarsTab, Views, Readers, ExemplarsEnabled, ExemplarFilter);
         false ->
             ?LOG_INFO("Instrument ~p already created. Ignoring attempt to create Instrument with the same name in the same Meter.", [Name]),
             ok
     end.
 
-%% used when a new View is added and the Views must be re-matched with each Instrument
-update_streams(InstrumentsTab, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Views, Readers, ExemplarsEnabled, ExemplarFilter) ->
+insert_instrument_callback(_CallbacksTab, #instrument{callback=undefined}) ->
+    ok;
+insert_instrument_callback(CallbacksTab, Instrument=#instrument{callback=Callback,
+                                                                callback_args=CallbackArgs}) ->
+    true = otel_metrics_tables:insert_callback(CallbacksTab, Callback, CallbackArgs, Instrument),
+    ok.
+
+update_streams(InstrumentsTab, StreamsTab, MetricsTab, ExemplarsTab, Views, Readers, ExemplarsEnabled, ExemplarFilter) ->
     otel_metrics_tables:foreach_instrument(InstrumentsTab,
                                            fun(Instrument) ->
                                                    update_streams_(Instrument,
-                                                                   CallbacksTab,
                                                                    StreamsTab,
                                                                    MetricsTab,
                                                                    ExemplarsTab,
@@ -357,7 +358,7 @@ update_streams(InstrumentsTab, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTa
                                            end).
 
 update_streams_(Instrument=#instrument{meter={_, Meter=#meter{}},
-                                       name=Name}, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab,
+                                       name=Name}, StreamsTab, MetricsTab, ExemplarsTab,
                 Views, Readers, ExemplarsEnabled, ExemplarFilter) ->
     ViewMatches = otel_view:match_instrument_to_views(Instrument, Views, ExemplarsEnabled, ExemplarFilter),
     Existing = otel_metrics_tables:match_streams(StreamsTab, Meter, Name),
@@ -369,20 +370,8 @@ update_streams_(Instrument=#instrument{meter={_, Meter=#meter{}},
                           [true = otel_metrics_tables:insert_stream(StreamsTab, Meter, Name, M)
                            || M=#stream{id=Id} <- Matches, not lists:member(Id, CurrentIds)],
                           [ok = otel_metrics_tables:delete_stream(StreamsTab, MetricsTab, ExemplarsTab, Meter, Name, S)
-                           || S=#stream{id=Id} <- Current, not lists:member(Id, MatchIds)],
-                          case {Instrument#instrument.callback, Instrument#instrument.callback_args} of
-                              {undefined, _} ->
-                                  ok;
-                              {Callback, CallbackArgs} ->
-                                  otel_metrics_tables:insert_callback(CallbacksTab, ReaderId, Callback, CallbackArgs, Instrument)
-                          end
+                           || S=#stream{id=Id} <- Current, not lists:member(Id, MatchIds)]
                   end, Readers).
-
-%% Match the Instrument to views and then store a per-Reader aggregation for the View
-register_callback_(CallbacksTab, Instruments, Callback, CallbackArgs, Readers) ->
-    lists:map(fun(#reader{id=ReaderId}) ->
-                      otel_metrics_tables:insert_callback(CallbacksTab, ReaderId, Callback, CallbackArgs, Instruments)
-              end, Readers).
 
 metric_reader(ReaderId, ReaderPid, DefaultAggregationMapping, Temporality) ->
     %% TODO: Uncomment when we can drop OTP-23 support

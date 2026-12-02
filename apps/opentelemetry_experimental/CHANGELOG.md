@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `otel_log_handler` defaults to `otel_exporter_logs_otlp`, which reads the `OTEL_EXPORTER_OTLP_LOGS_*` settings and defaults to `http_protobuf`; the old default, the traces exporter, could not export logs
 - `otel_log_handler` exports every second (`scheduled_delay_ms` was 5 s) and as soon as a batch reaches `max_export_batch_size`
 - Depends on `opentelemetry_exporter`
+- A metric reader module's `start_link/3` gets the meter server's registered name as its second argument, not the provider supervisor, and registers with the meter server in `init/1`
 
 ### Fixed
 - `otel_log_handler` reports dropped records, bounds its queue before the mailbox, never exports its own logs, and accounts for every record on removal, crash or kill
@@ -19,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An observable callback that raises no longer crashes the metric reader; that collection exports none of its instruments' metrics, on every temporality and aggregation, and the next delta is taken from the last exported value
 - Streams that share a name (an instrument in another meter, a view renamed onto an instrument, two views of one instrument) keep separate metric rows instead of adding into each other and exporting the sum twice
 - `otel_meter_server:add_view` called after an instrument exists gives it the streams a view configured at start would: the default stream and its rows are removed once a view matches, and an unrelated view no longer adds one
+- A metric reader that registers after `otel_meter:register_callback/4` now runs that callback; before, it exported the callback's instruments with no datapoints
+- Measurements recorded, and `force_flush` called, as soon as the application has started reach every configured metric reader; before, a reader registered after the start returned, and until it did its measurements were dropped and `force_flush` skipped it
 
 ## [opentelemetry_experimental/v0.6.0] - 2026-09-15
 
