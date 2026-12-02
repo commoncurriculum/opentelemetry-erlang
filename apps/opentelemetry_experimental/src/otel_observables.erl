@@ -22,14 +22,16 @@
 -include_lib("kernel/include/logger.hrl").
 -include_lib("opentelemetry_api_experimental/include/otel_metrics.hrl").
 -include("otel_view.hrl").
+-include("otel_metrics.hrl").
 -include_lib("opentelemetry_api/include/otel_ctx.hrl").
 
 -type callbacks() :: [{otel_instrument:callback(), otel_instrument:callback_args(), otel_instrument:t()}].
 
-%% call each callback and associate the result with the Instruments it observes
--spec run_callbacks(callbacks(), reference(), ets:table(), ets:table(), ets:table()) -> ok.
+%% call each callback and associate the result with the Instruments it observes,
+%% returning the stream keys of the Instruments whose callback raised
+-spec run_callbacks(callbacks(), reference(), ets:table(), ets:table(), ets:table()) -> [{#meter{}, atom()}].
 run_callbacks(Callbacks, ReaderId, StreamTab, MetricsTab, ExemplarsTab) ->
-    lists:foreach(fun({Callback, CallbackArgs, Instruments}) ->
+    lists:flatmap(fun({Callback, CallbackArgs, Instruments}) ->
                           case observe(Callback, CallbackArgs) of
                               {ok, Results, Ctx} when is_list(Instruments) ->
                                   handle_instruments_observations(Ctx,
@@ -38,7 +40,8 @@ run_callbacks(Callbacks, ReaderId, StreamTab, MetricsTab, ExemplarsTab) ->
                                                                   StreamTab,
                                                                   MetricsTab,
                                                                   ExemplarsTab,
-                                                                  ReaderId);
+                                                                  ReaderId),
+                                  [];
                               {ok, Results, Ctx} ->
                                   %% when not a list of instruments it isn't expecting named observation
                                   %% results so we use handle_instrument instead of handle_instruments
@@ -50,9 +53,10 @@ run_callbacks(Callbacks, ReaderId, StreamTab, MetricsTab, ExemplarsTab) ->
                                                                  StreamTab,
                                                                  MetricsTab,
                                                                  ExemplarsTab,
-                                                                 ReaderId);
+                                                                 ReaderId),
+                                  [];
                               error ->
-                                  ok
+                                  [{Meter, Name} || #instrument{meter={_, Meter}, name=Name} <- lists:flatten([Instruments])]
                           end
                   end, Callbacks).
 

@@ -31,7 +31,9 @@
          foreach_instrument/2,
          lookup_instrument/3,
          lookup_explicit_histogram_bucket_counts/5,
-         lookup_sum_checkpoint/5]).
+         lookup_sum_checkpoint/5,
+         generation_rows/4,
+         carry_forward/3]).
 
 -include("otel_metrics.hrl").
 -include("otel_view.hrl").
@@ -104,6 +106,22 @@ lookup_instrument(InstrumentsTab, Meter, Name) ->
 -spec lookup_explicit_histogram_bucket_counts(ets:table(), atom(), opentelemetry:attributes_map(), reference(), number()) -> counters:counters_ref().
 lookup_explicit_histogram_bucket_counts(Table, Name, Attributes, ReaderId, Generation) ->
     ets_lookup_element(Table, {Name, Attributes, ReaderId, Generation}, #explicit_histogram_aggregation.bucket_counts, false).
+
+-spec generation_rows(ets:table(), atom(), reference(), integer()) -> [tuple()].
+generation_rows(Tab, Name, ReaderId, Generation) ->
+    Key = {element, 2, '$1'},
+    ets:select(Tab, [{'$1',
+                      [{'=:=', {element, 1, Key}, {const, Name}},
+                       {'=:=', {element, 3, Key}, {const, ReaderId}},
+                       {'=:=', {element, 4, Key}, {const, Generation}}],
+                      ['$1']}]).
+
+%% rows already observed in Generation by another callback are newer, so they win
+-spec carry_forward(ets:table(), [tuple()], integer()) -> ok.
+carry_forward(Tab, Rows, Generation) ->
+    lists:foreach(fun(Row) ->
+                          ets:insert_new(Tab, setelement(2, Row, setelement(4, element(2, Row), Generation)))
+                  end, Rows).
 
 -spec lookup_sum_checkpoint(ets:table(), atom(), opentelemetry:attributes_map(), reference(), number()) -> number().
 lookup_sum_checkpoint(Tab, Name, Attributes, ReaderId, Generation) ->
