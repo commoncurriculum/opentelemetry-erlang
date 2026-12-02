@@ -101,6 +101,7 @@
 
          views :: [otel_view:t()],
          readers :: [#reader{}],
+         callbacks :: [{[otel_instrument:t()], otel_instrument:callback(), otel_instrument:callback_args()}],
 
          resource :: otel_resource:t(),
 
@@ -204,6 +205,7 @@ init([Name, RegName, Resource, Config]) ->
                 exemplar_filter=ExemplarFilter,
                 views=Views,
                 readers=[],
+                callbacks=[],
                 resource=Resource,
                 producers=Producers}}.
 
@@ -223,6 +225,7 @@ handle_call(get_readers, _From, State=#state{readers=Readers}) ->
 handle_call({add_metric_reader, ReaderId, ReaderPid, DefaultAggregationMapping, Temporality},
             _From, State=#state{readers=Readers,
                                 views=Views,
+                                callbacks=Callbacks,
                                 instruments_tab=InstrumentsTab,
                                 callbacks_tab=CallbacksTab,
                                 streams_tab=StreamsTab,
@@ -241,6 +244,8 @@ handle_call({add_metric_reader, ReaderId, ReaderPid, DefaultAggregationMapping, 
     %% create Streams entries for existing View/Instrument
     %% matches for the new Reader
     _ = update_streams(InstrumentsTab, CallbacksTab, StreamsTab, Views, Readers1, ExemplarsEnabled, ExemplarFilter),
+    _ = [register_callback_(CallbacksTab, Instruments, Callback, CallbackArgs, [Reader])
+         || {Instruments, Callback, CallbackArgs} <- lists:reverse(Callbacks)],
 
     {reply, {CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Resource, Producers}, State#state{readers=Readers1}};
 handle_call(resource, _From, State=#state{resource=Resource}) ->
@@ -255,9 +260,10 @@ handle_call({add_instrument, Instrument}, _From, State=#state{readers=Readers,
     _ = add_instrument_(InstrumentsTab, CallbacksTab, StreamsTab, Instrument, Views, Readers, ExemplarsEnabled, ExemplarFilter),
     {reply, ok, State};
 handle_call({register_callback, Instruments, Callback, CallbackArgs}, _From, State=#state{readers=Readers,
+                                                                                          callbacks=Callbacks,
                                                                                           callbacks_tab=CallbacksTab}) ->
     _ = register_callback_(CallbacksTab, Instruments, Callback, CallbackArgs, Readers),
-    {reply, ok, State};
+    {reply, ok, State#state{callbacks=[{Instruments, Callback, CallbackArgs} | Callbacks]}};
 handle_call({get_meter, Name, Vsn, SchemaUrl}, _From, State=#state{shared_meter=Meter}) ->
     Scope = opentelemetry:instrumentation_scope(Name, Vsn, SchemaUrl),
     MeterTuple = {Meter#meter.module,

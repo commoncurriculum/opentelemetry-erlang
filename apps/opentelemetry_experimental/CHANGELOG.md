@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `otel_log_handler` reports dropped records, bounds its queue before the mailbox, never exports its own logs, and accounts for every record on removal, crash or kill
 - Removing an `otel_log_handler` or calling the meter's `force_flush` no longer blocks logger or the meter server
 - `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` and `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` no longer crash the exporter
+- A metric reader that registers after `otel_meter:register_callback/4` now runs that callback; before, it exported the callback's instruments with no datapoints
 
 ## [opentelemetry_experimental/v0.6.0] - 2026-09-15
 
