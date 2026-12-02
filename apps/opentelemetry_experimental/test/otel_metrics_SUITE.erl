@@ -120,7 +120,8 @@ all() ->
      using_macros, float_counter, float_updown_counter, float_histogram,
      sync_filtered_attributes, async_filtered_attributes, delta_observable_counter,
      bad_observable_return, raising_observable_callback, raising_delta_observable_callback,
-     raising_callback_carries_only_its_own_series,
+     raising_callback_carries_only_its_own_series, raising_callback_raises_again,
+     raising_multi_instrument_callback,
      default_resource, histogram_aggregation_options, advisory_params,
      sync_delta_histogram, async_cumulative_page_faults, async_delta_page_faults,
      async_attribute_removal, sync_cumulative_histogram, simple_fixed_exemplars,
@@ -249,6 +250,10 @@ init_per_testcase(async_delta_page_faults, Config) ->
 init_per_testcase(raising_delta_observable_callback, Config) ->
     init_per_testcase(delta_observable_counter, Config);
 init_per_testcase(raising_callback_carries_only_its_own_series, Config) ->
+    init_per_testcase(delta_observable_counter, Config);
+init_per_testcase(raising_callback_raises_again, Config) ->
+    init_per_testcase(delta_observable_counter, Config);
+init_per_testcase(raising_multi_instrument_callback, Config) ->
     init_per_testcase(delta_observable_counter, Config);
 init_per_testcase(delta_observable_counter, Config) ->
     DeltaObservableCounterTemporality = maps:put(?KIND_OBSERVABLE_COUNTER, ?TEMPORALITY_DELTA, default_temporality_mapping()),
@@ -1458,15 +1463,7 @@ raising_delta_observable_callback(_Config) ->
                   [{1, #{b => 1}}],
                   [{1, #{b => 1}}, {5, #{a => 1}}],
                   [{1, #{a => 1}}, {1, #{b => 1}}]],
-                 [begin
-                      otel_meter_server:force_flush(),
-                      receive
-                          {otel_metric, #metric{name=a_observable_counter, data=#sum{datapoints=Datapoints}}} ->
-                              lists:sort([{V, A} || #datapoint{value=V, attributes=A} <- Datapoints])
-                      after 5000 ->
-                              ct:fail(metric_receive_timeout)
-                      end
-                  end || _ <- lists:seq(1, 4)]),
+                 [Sums || [Sums] <- flush_sums([a_observable_counter], 4)]),
 
     ok.
 
@@ -1502,17 +1499,70 @@ raising_callback_carries_only_its_own_series(_Config) ->
                   [],
                   [{2, #{b => 1}}, {5, #{a => 1}}],
                   [{1, #{a => 1}}, {1, #{b => 1}}]],
-                 [begin
-                      otel_meter_server:force_flush(),
-                      receive
-                          {otel_metric, #metric{name=a_observable_counter, data=#sum{datapoints=Datapoints}}} ->
-                              lists:sort([{V, A} || #datapoint{value=V, attributes=A} <- Datapoints])
-                      after 5000 ->
-                              ct:fail(metric_receive_timeout)
-                      end
-                  end || _ <- lists:seq(1, 4)]),
+                 [Sums || [Sums] <- flush_sums([a_observable_counter], 4)]),
 
     ok.
+
+raising_callback_raises_again(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum})),
+
+    Calls = atomics:new(1, []),
+    _ = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                             fun(_Args) ->
+                                                     case atomics:add_get(Calls, 1, 1) of
+                                                         1 -> [{10, #{a => 1}}];
+                                                         N when N =< 3 -> error(callback_crashed);
+                                                         4 -> [{15, #{a => 1}}];
+                                                         _ -> [{16, #{a => 1}}]
+                                                     end
+                                             end,
+                                             [],
+                                             #{description => <<"raises twice">>, unit => kb}),
+
+    ?assertEqual([[{10, #{a => 1}}], [], [], [{5, #{a => 1}}], [{1, #{a => 1}}]],
+                 [Sums || [Sums] <- flush_sums([a_observable_counter], 5)]),
+
+    ok.
+
+raising_multi_instrument_callback(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum})),
+    ?assert(otel_meter_server:add_view(#{instrument_name => b_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum})),
+
+    A = otel_meter:create_observable_counter(Meter, a_observable_counter, fun(_Args) -> [] end, [], #{}),
+    B = otel_meter:create_observable_counter(Meter, b_observable_counter, fun(_Args) -> [] end, [], #{}),
+    Calls = atomics:new(1, []),
+    otel_meter:register_callback(Meter, [A, B],
+                                 fun(_Args) ->
+                                         case atomics:add_get(Calls, 1, 1) of
+                                             1 -> [{a_observable_counter, [{10, #{}}]}, {b_observable_counter, [{100, #{}}]}];
+                                             2 -> error(callback_crashed);
+                                             _ -> [{a_observable_counter, [{15, #{}}]}, {b_observable_counter, [{150, #{}}]}]
+                                         end
+                                 end, []),
+
+    ?assertEqual([[[{10, #{}}], [{100, #{}}]],
+                  [[], []],
+                  [[{5, #{}}], [{50, #{}}]]],
+                 flush_sums([a_observable_counter, b_observable_counter], 3)),
+
+    ok.
+
+%% sorted datapoints of each named sum metric, for each of Count collections
+flush_sums(Names, Count) ->
+    [begin
+         otel_meter_server:force_flush(),
+         [receive
+              {otel_metric, #metric{name=Name, data=#sum{datapoints=Datapoints}}} ->
+                  lists:sort([{V, Attributes} || #datapoint{value=V, attributes=Attributes} <- Datapoints])
+          after 5000 ->
+                  ct:fail({metric_receive_timeout, Name})
+          end || Name <- Names]
+     end || _ <- lists:seq(1, Count)].
 
 advisory_params(_Config) ->
     DefaultMeter = otel_meter_default,

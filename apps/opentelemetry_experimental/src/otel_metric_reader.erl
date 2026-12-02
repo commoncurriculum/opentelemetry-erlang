@@ -254,7 +254,8 @@ collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId, CallbackS
     Generation = inc_checkpoint_generation(ReaderId),
 
     %% collecting deletes the previous generation, which the next delta conversion
-    %% subtracts, so the series of callbacks that raised are copied into this one
+    %% subtracts, so the series of callbacks that raised are copied into this one:
+    %% read before collecting deletes them, written after so checkpointing can't reset them
     Carried = otel_metrics_tables:lookup_series(MetricsTab, ReaderId, Generation - 1, RaisedSeries),
     Metrics = collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Generation, ReaderId, [], Key),
     otel_metrics_tables:carry_forward(MetricsTab, Carried, Generation),
