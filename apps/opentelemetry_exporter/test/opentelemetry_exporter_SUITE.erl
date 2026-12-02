@@ -25,6 +25,8 @@ all() ->
 groups() ->
     [{functional, [], [configuration, span_round_trip, span_flags, ets_instrumentation_info, to_any_value_boolean, to_attributes,
                        http_export_times_out, grpc_export_times_out, grpc_export_without_a_deadline,
+                       set_exporter_during_a_grpc_export,
+                       grpc_channel_that_cannot_start_falls_back_to_a_working_http_exporter,
                        experimental_0_6_can_still_call_the_exporter]},
      {grpc, [], [verify_export]},
      {grpc_gzip, [], [verify_export]},
@@ -645,7 +647,81 @@ grpc_export_without_a_deadline(_Config) ->
                                                               Channel, infinity))
       end).
 
+set_exporter_during_a_grpc_export(_Config) ->
+    persistent_term:put(gated_trace_service, self()),
+    with_grpc_collector(
+      gated_trace_service,
+      fun(Port) ->
+              Opts = #{protocol => grpc, endpoints => [{http, "127.0.0.1", Port, []}]},
+              {ok, Pid, #{reg_name := RegName}} =
+                  otel_batch_processor:start_link(#{name => grpc_set_exporter,
+                                                    resource => otel_resource:create([]),
+                                                    exporter => {opentelemetry_exporter, Opts},
+                                                    scheduled_delay_ms => timer:minutes(10)}),
+              true = unlink(Pid),
+              true = otel_batch_processor:on_end(gated_span(), #{reg_name => RegName}),
+              otel_batch_processor:force_flush(#{reg_name => RegName}),
+              First = receive {exported, 1, Handler} -> Handler end,
+              Self = self(),
+              spawn_link(fun() ->
+                                 Self ! {set, otel_batch_processor:set_exporter(grpc_set_exporter, opentelemetry_exporter, Opts)}
+                         end),
+              First ! continue,
+              receive {set, ok} -> ok end,
+              [true = otel_batch_processor:on_end(gated_span(), #{reg_name => RegName}) || _ <- lists:seq(1, 5)],
+              otel_batch_processor:force_flush(#{reg_name => RegName}),
+              Second = receive
+                           {exported, Count, Next} -> Next ! continue, Count
+                       after 5000 ->
+                           nothing_exported
+                       end,
+              ok = gen_statem:stop(RegName),
+              ?assertEqual(5, Second)
+      end).
+
+gated_span() ->
+    #span{trace_id = otel_id_generator:generate_trace_id(),
+          span_id = otel_id_generator:generate_span_id(),
+          name = <<"gated">>,
+          kind = ?SPAN_KIND_INTERNAL,
+          start_time = opentelemetry:timestamp(),
+          end_time = opentelemetry:timestamp(),
+          trace_flags = 1,
+          attributes = otel_attributes:new([], 128, 128),
+          events = otel_events:new(128, 128, 128),
+          links = otel_links:new([], 128, 128, 128),
+          tracestate = otel_tracestate:new([]),
+          instrumentation_scope = #instrumentation_scope{name = <<"gated">>, version = <<"1">>, schema_url = <<>>}}.
+
+grpc_channel_that_cannot_start_falls_back_to_a_working_http_exporter(_Config) ->
+    {ok, _} = application:ensure_all_started(grpcbox),
+    {ok, _} = application:ensure_all_started(inets),
+    Endpoints = [{http, "127.0.0.1", 4317, []}],
+    {ok, ChannelPid} = grpcbox_channel:start_link(self(), Endpoints, #{}),
+    true = unlink(ChannelPid),
+    {ok, #{protocol := Protocol, httpc_profile := HttpcProfile}} =
+        otel_exporter_otlp:init(#{protocol => grpc, endpoints => Endpoints}),
+    Options = (catch httpc:get_options([ipfamily], HttpcProfile)),
+    _ = otel_exporter_otlp:shutdown(undefined, undefined, HttpcProfile),
+    grpcbox_channel:stop(self()),
+    ?assertEqual({http_protobuf, {ok, [{ipfamily, inet6fb4}]}}, {Protocol, Options}).
+
 with_slow_grpc_collector(Fun) ->
+    with_grpc_collector(
+      slow_trace_service,
+      fun(Port) ->
+              Channel = make_ref(),
+              {ok, ChannelPid} = grpcbox_channel:start_link(Channel, [{http, "127.0.0.1", Port, []}], #{}),
+              unlink(ChannelPid),
+              await_ready(Channel, 50),
+              try
+                  Fun(Channel)
+              after
+                  grpcbox_channel:stop(Channel)
+              end
+      end).
+
+with_grpc_collector(Service, Fun) ->
     {ok, _} = application:ensure_all_started(grpcbox),
     {ok, Probe} = gen_tcp:listen(0, []),
     {ok, Port} = inet:port(Probe),
@@ -653,16 +729,11 @@ with_slow_grpc_collector(Fun) ->
     ListenOpts = #{port => Port, ip => {127,0,0,1}},
     {ok, _} = grpcbox:start_server(#{grpc_opts => #{service_protos => [opentelemetry_exporter_trace_service_pb],
                                                          services => #{'opentelemetry.proto.collector.trace.v1.TraceService' =>
-                                                                           slow_trace_service}},
+                                                                           Service}},
                                           listen_opts => ListenOpts}),
-    Channel = make_ref(),
-    {ok, ChannelPid} = grpcbox_channel:start_link(Channel, [{http, "127.0.0.1", Port, []}], #{}),
-    unlink(ChannelPid),
-    await_ready(Channel, 50),
     try
-        Fun(Channel)
+        Fun(Port)
     after
-        grpcbox_channel:stop(Channel),
         grpcbox_services_simple_sup:terminate_child(ListenOpts)
     end.
 

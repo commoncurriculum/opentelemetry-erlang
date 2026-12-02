@@ -17,9 +17,10 @@ all() ->
      every_scope_is_exported_test,
      span_written_during_an_export_goes_out_in_the_next_export_test,
      terminate_with_a_runner_mid_drain_exports_everything_test,
+     terminate_exports_spans_accepted_while_it_drains_test,
      terminate_lets_the_runner_finish_before_shutting_the_exporter_down_test,
      slow_runner_does_not_outlast_the_supervisor_shutdown_test,
-     set_exporter_shuts_the_old_exporter_down_after_the_running_export_test,
+     set_exporter_waits_for_the_running_export_test,
      raising_exporter_shutdown_does_not_crash_the_processor_test,
      exporting_runner_timeout_test].
 
@@ -195,6 +196,61 @@ terminate_with_a_runner_mid_drain_exports_everything_test(_Config) ->
              end,
     ?assertEqual({100000, none}, {counters:get(Exported, 1), Logged}).
 
+terminate_exports_spans_accepted_while_it_drains_test(_Config) ->
+    Results = [stop_with_suspended_writers(I) || I <- lists:seq(1, 30)],
+    ?assertEqual([], [Result || Result <- Results, Result =/= #{failed => #{}, lost => 0}]).
+
+stop_with_suspended_writers(I) ->
+    Finished = counters:new(1, []),
+    {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                          #{name => list_to_atom(lists:concat([test_processor_suspended_writers_, I])),
+                                            resource => otel_resource:create([]),
+                                            exporter => {?MODULE, {gate, self(), Finished}},
+                                            max_queue_size => infinity,
+                                            scheduled_delay_ms => timer:minutes(10)}),
+    true = unlink(Pid),
+    Self = self(),
+    Writers = [spawn_link(fun() -> Self ! {written, self(), write_until_stopped(RegName, generate_span(scope(N)), #{})} end)
+               || N <- lists:seq(1, 16)],
+    Priority = process_flag(priority, high),
+    timer:sleep(1),
+    Tag = make_ref(),
+    [true = erlang:suspend_process(W, [{asynchronous, Tag}]) || W <- Writers],
+    [receive {Tag, _} -> ok end || _ <- Writers],
+    process_flag(priority, Priority),
+    spawn_link(fun() -> Self ! {stopped, gen_statem:stop(RegName, shutdown, infinity)} end),
+    %% a terminate that does not wait for the suspended writers drains well within this
+    Drained = receive
+                  {exporting, _, _} = Early -> Early
+              after 50 ->
+                  waiting_for_writers
+              end,
+    [true = erlang:resume_process(W) || W <- Writers],
+    {exporting, Terminate, Exported} = case Drained of
+                                           waiting_for_writers -> receive {exporting, _, _} = Late -> Late end;
+                                           _ -> Drained
+                                       end,
+    Terminate ! continue,
+    receive {stopped, ok} -> ok end,
+    Written = lists:foldl(fun(Writer, Acc) ->
+                                  receive
+                                      {written, Writer, Counts} ->
+                                          maps:merge_with(fun(_, A, B) -> A + B end, Acc, Counts)
+                                  end
+                          end, #{}, Writers),
+    #{failed => maps:remove(true, Written), lost => maps:get(true, Written, 0) - Exported}.
+
+write_until_stopped(RegName, Span, Counts) ->
+    case otel_batch_processor:on_end(Span, #{reg_name => RegName}) of
+        dropped ->
+            case whereis(RegName) of
+                undefined -> Counts;
+                _ -> write_until_stopped(RegName, Span, Counts)
+            end;
+        Result ->
+            write_until_stopped(RegName, Span, maps:update_with(Result, fun(C) -> C + 1 end, 1, Counts))
+    end.
+
 terminate_lets_the_runner_finish_before_shutting_the_exporter_down_test(_Config) ->
     Finished = counters:new(1, []),
     {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
@@ -242,7 +298,7 @@ slow_runner_does_not_outlast_the_supervisor_shutdown_test(_Config) ->
                      end,
     ?assertEqual({shutdown, 100, dropped}, {Reason, counters:get(Exported, 1), Late}).
 
-set_exporter_shuts_the_old_exporter_down_after_the_running_export_test(_Config) ->
+set_exporter_waits_for_the_running_export_test(_Config) ->
     Finished = counters:new(1, []),
     {ok, _Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
                                            #{name => test_processor_retire,
@@ -252,14 +308,15 @@ set_exporter_shuts_the_old_exporter_down_after_the_running_export_test(_Config) 
     true = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
     otel_batch_processor:force_flush(#{reg_name => RegName}),
     Runner = receive {exporting, R, 1} -> R end,
-    ok = otel_batch_processor:set_exporter(test_processor_retire, ?MODULE, []),
+    Self = self(),
+    spawn_link(fun() -> Self ! {set, otel_batch_processor:set_exporter(test_processor_retire, ?MODULE, [])} end),
     ShutDown = receive
                    {exporter_shutdown, Early} -> {while_exporting, Early}
-               after 0 ->
+               after 100 ->
                    Runner ! continue,
                    receive {exporter_shutdown, Late} -> {after_export, Late} end
                end,
-    ?assertEqual({after_export, 1}, ShutDown).
+    ?assertEqual({{after_export, 1}, ok}, {ShutDown, receive {set, Set} -> Set end}).
 
 raising_exporter_shutdown_does_not_crash_the_processor_test(_Config) ->
     {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(

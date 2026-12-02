@@ -65,7 +65,6 @@
                exporter_config      :: {module(), term()} | undefined | none,
                resource             :: otel_resource:t() | undefined,
                runner               :: {pid(), integer()} | undefined,
-               retired_exporters=[] :: [{module(), term()}],
                max_queue_size       :: integer() | infinity,
                exporting_timeout_ms :: integer(),
                check_table_size_ms  :: integer() | infinity,
@@ -77,7 +76,9 @@
 -define(DEFAULT_EXPORTER_TIMEOUT_MS, timer:seconds(30)).
 -define(DEFAULT_CHECK_TABLE_SIZE_MS, timer:seconds(1)).
 
--define(ENABLED_KEY(RegName), {?MODULE, enabled_key, RegName}).
+-define(GATE_KEY(RegName), {?MODULE, gate, RegName}).
+-define(ENABLED, 1).
+-define(WRITERS, 2).
 
 -ifdef(TEST).
 -export([table_to_list/1]).
@@ -119,7 +120,7 @@ on_start(_Ctx, Span, _) ->
 
 %% @private
 -spec on_end(opentelemetry:span(), otel_span_processor:processor_config())
-            -> true | dropped | {error, invalid_span} | {error, no_export_buffer}.
+            -> true | dropped | {error, invalid_span} | {error, no_batch_span_processor} | {error, other}.
 on_end(#span{trace_flags=TraceFlags}, _) when not(?IS_SAMPLED(TraceFlags)) ->
     dropped;
 on_end(Span=#span{}, #{reg_name := RegName}) ->
@@ -151,6 +152,7 @@ init([Args=#{reg_name := RegName}]) ->
     %% Resource = otel_tracer_provider:resource(),
 
     _ = new_export_table(RegName),
+    persistent_term:put(?GATE_KEY(RegName), atomics:new(2, [])),
 
     %% only enable export table if there is going to be an exporter
     case maps:get(exporter, Args, none) of
@@ -271,13 +273,19 @@ handle_event_(_State, {timeout, check_table_size}, check_table_size, #data{max_q
             enable(RegName)
     end,
     {keep_state_and_data, [{{timeout, check_table_size}, CheckInterval, check_table_size}]};
-handle_event_(_, {call, From}, {set_exporter, ExporterConfig}, Data=#data{exporter=OldExporter,
-                                                                          reg_name=RegName}) ->
+%% the running export still uses the old exporter, and the OTLP gRPC exporter names its
+%% channel after this process, so a new one cannot start until the old one is shut down
+handle_event_(exporting, {call, _From}, {set_exporter, _ExporterConfig}, _Data) ->
+    {keep_state_and_data, [postpone]};
+handle_event_(idle, {call, From}, {set_exporter, ExporterConfig}, Data=#data{exporter=OldExporter,
+                                                                             reg_name=RegName}) ->
+    shutdown_exporter(OldExporter),
+
     %% enable immediately or else spans will be dropped for a period even after this call returns
     enable(RegName),
 
-    {keep_state, retire_exporter(OldExporter, Data#data{exporter=undefined,
-                                                        exporter_config=ExporterConfig}),
+    {keep_state, Data#data{exporter=undefined,
+                           exporter_config=ExporterConfig},
      [{reply, From, ok}, {next_event, internal, init_exporter}]};
 handle_event_(_, internal, init_exporter, Data=#data{exporter=undefined,
                                                      exporter_config=ExporterConfig,
@@ -291,14 +299,16 @@ handle_event_(_, _, _, _) ->
 terminate(_Reason, _State, Data=#data{exporter=Exporter,
                                       resource=Resource,
                                       reg_name=RegName}) ->
-    %% the supervisor kills this process once its shutdown time is up, so
-    %% the runner gets at most half of it and the rest is left for the exporter
-    ShutdownDeadline = erlang:monotonic_time(millisecond) + otel_span_processor_sup:shutdown_ms() div 2,
+    %% the supervisor kills this process once its shutdown time is up, so waiting for
+    %% writers and the runner takes at most half of it; the final export is bounded
+    %% only by the exporter's own timeout
+    WaitDeadline = erlang:monotonic_time(millisecond) + otel_span_processor_sup:shutdown_ms() div 2,
     disable(RegName),
+    await_writers(RegName, WaitDeadline),
 
     %% `export' is used to perform a blocking export
     _ = export(Exporter, Resource, take_batch(RegName)),
-    _ = stop_runner(Data, ShutdownDeadline),
+    _ = stop_runner(Data, WaitDeadline),
 
     %% Synchronously shut the exporter down before this gen_statem exits.
     %% Linked transport resources (e.g. grpcbox channels) clean up via
@@ -327,21 +337,34 @@ clear_table_and_disable(RegName) ->
     ets:delete_all_objects(RegName).
 
 enable(RegName)->
-    persistent_term:put(?ENABLED_KEY(RegName), true).
+    atomics:put(persistent_term:get(?GATE_KEY(RegName)), ?ENABLED, 1).
 
 disable(RegName) ->
-    persistent_term:put(?ENABLED_KEY(RegName), false).
+    atomics:put(persistent_term:get(?GATE_KEY(RegName)), ?ENABLED, 0).
 
-is_enabled(RegName) ->
-    persistent_term:get(?ENABLED_KEY(RegName), true).
+%% a writer that saw inserts enabled may not have inserted yet
+await_writers(RegName, Deadline) ->
+    case atomics:get(persistent_term:get(?GATE_KEY(RegName)), ?WRITERS) =:= 0 orelse until(Deadline) =:= 0 of
+        true ->
+            ok;
+        false ->
+            timer:sleep(1),
+            await_writers(RegName, Deadline)
+    end.
 
 do_insert(RegName, Span) ->
     try
-        case is_enabled(RegName) of
-            true ->
-                ets:insert(RegName, Span);
-            _ ->
-                dropped
+        Gate = persistent_term:get(?GATE_KEY(RegName)),
+        atomics:add(Gate, ?WRITERS, 1),
+        try
+            case atomics:get(Gate, ?ENABLED) of
+                1 ->
+                    ets:insert(RegName, Span);
+                0 ->
+                    dropped
+            end
+        after
+            atomics:sub(Gate, ?WRITERS, 1)
         end
     catch
         error:badarg ->
@@ -351,16 +374,15 @@ do_insert(RegName, Span) ->
     end.
 
 complete_exporting(Data) ->
-    {next_state, idle, runner_stopped(Data)}.
+    {next_state, idle, Data#data{runner=undefined}}.
 
-stop_runner(Data=#data{runner=undefined}, _ShutdownDeadline) ->
+stop_runner(Data=#data{runner=undefined}, _Deadline) ->
     Data;
-stop_runner(Data=#data{runner={RunnerPid, RunnerDeadline}}, ShutdownDeadline) ->
-    Wait = max(0, min(RunnerDeadline, ShutdownDeadline) - erlang:monotonic_time(millisecond)),
+stop_runner(Data=#data{runner={RunnerPid, RunnerDeadline}}, Deadline) ->
     receive
         {'EXIT', RunnerPid, _} ->
-            runner_stopped(Data)
-    after Wait ->
+            Data#data{runner=undefined}
+    after until(min(RunnerDeadline, Deadline)) ->
             kill_runner(Data)
     end.
 
@@ -370,20 +392,11 @@ kill_runner(Data=#data{runner={RunnerPid, _}}) ->
     erlang:exit(RunnerPid, kill),
     receive
         {'DOWN', Mon, process, RunnerPid, _} ->
-            runner_stopped(Data)
+            Data#data{runner=undefined}
     end.
 
-runner_stopped(Data=#data{retired_exporters=RetiredExporters}) ->
-    lists:foreach(fun shutdown_exporter/1, RetiredExporters),
-    Data#data{runner=undefined,
-              retired_exporters=[]}.
-
-%% a running export still uses the old exporter, so it is shut down after the runner stops
-retire_exporter(Exporter, Data=#data{runner=undefined}) ->
-    shutdown_exporter(Exporter),
-    Data;
-retire_exporter(Exporter, Data=#data{retired_exporters=RetiredExporters}) ->
-    Data#data{retired_exporters=[Exporter | RetiredExporters]}.
+until(Deadline) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).
 
 shutdown_exporter(Exporter) ->
     try
