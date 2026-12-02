@@ -26,14 +26,22 @@
 
          insert_instrument/4,
          insert_stream/4,
-         delete_stream/6,
+         retire_stream/4,
+         fold_streams/3,
+         delete_retired_stream/4,
+         series_attributes/3,
+         lookup_row/2,
+         insert_row/3,
+         delete_row/3,
          insert_callback/4,
          callbacks/1,
          match_streams/3,
          foreach_instrument/2,
          lookup_instrument/3,
+         lookup_sum_checkpoint/2,
          lookup_explicit_histogram_bucket_counts/5]).
 
+-include_lib("opentelemetry_api_experimental/include/otel_metrics.hrl").
 -include("otel_metrics.hrl").
 -include("otel_view.hrl").
 
@@ -55,11 +63,13 @@ streams_tab(Name) ->
                                                                {keypos, 1},
                                                                public]).
 
+%% ordered by stream id, so a select on one stream's rows is a range scan
 metrics_tab(Name) ->
-    ets:new(list_to_atom(lists:concat([metrics, "_", Name])), [set,
+    ets:new(list_to_atom(lists:concat([metrics, "_", Name])), [ordered_set,
                                                                named_table,
                                                                {keypos, 2},
-                                                               public]).
+                                                               public,
+                                                               {write_concurrency, true}]).
 
 exemplars_tab(Name) ->
     ets:new(list_to_atom(lists:concat([exemplars, "_", Name])), [set,
@@ -76,13 +86,57 @@ insert_instrument(InstrumentsTab, Meter, Name, Instrument) ->
 insert_stream(StreamsTab, Meter, Name, Stream) ->
     ets:insert(StreamsTab, {{Meter, Name}, Stream}).
 
--spec delete_stream(ets:table(), ets:table(), ets:table(), #meter{}, atom(), #stream{}) -> ok.
-delete_stream(StreamsTab, MetricsTab, ExemplarsTab, Meter, Name, Stream=#stream{id=Id, reader=ReaderId}) ->
+%% A retiring stream is out of the measurement path's lookup but stays for its
+%% reader to collect once more, which then deletes it with `delete_retired_stream'.
+-spec retire_stream(ets:table(), #meter{}, atom(), #stream{}) -> true.
+retire_stream(StreamsTab, Meter, Name, Stream) ->
     true = ets:delete_object(StreamsTab, {{Meter, Name}, Stream}),
-    _ = ets:select_delete(MetricsTab, [{'$1', [{'=:=', {element, 1, {element, 2, '$1'}}, {const, Id}},
-                                               {'=:=', {element, 3, {element, 2, '$1'}}, {const, ReaderId}}], [true]}]),
-    _ = ets:select_delete(ExemplarsTab, [{{{Id, '_', ReaderId, '_'}, '_'}, [], [true]},
-                                         {{{{Id, '_', ReaderId, '_'}, '_'}, '_'}, [], [true]}]),
+    ets:insert(StreamsTab, {{retiring, {Meter, Name}}, Stream}).
+
+-spec fold_streams(fun((active | retiring, #stream{}, Acc) -> Acc), Acc, ets:table()) -> Acc.
+fold_streams(Fun, Acc, StreamsTab) ->
+    ets:foldl(fun({{retiring, _}, Stream}, A) -> Fun(retiring, Stream, A);
+                 ({_, Stream}, A) -> Fun(active, Stream, A)
+              end, Acc, StreamsTab).
+
+-spec delete_retired_stream(ets:table(), ets:table(), ets:table(), #stream{}) -> ok.
+delete_retired_stream(StreamsTab, MetricsTab, ExemplarsTab, Stream=#stream{id=Id,
+                                                                           reader=ReaderId,
+                                                                           instrument=#instrument{meter={_, Meter},
+                                                                                                  name=Name}}) ->
+    true = ets:delete_object(StreamsTab, {{retiring, {Meter, Name}}, Stream}),
+    Rows = {Id, '_', ReaderId, '_'},
+    _ = ets:select_delete(MetricsTab, [{Pattern, [], [true]} || Pattern <- row_patterns(Rows)]),
+    delete_exemplars(ExemplarsTab, Rows).
+
+%% the attributes of a stream's series that have a row in `Generation' or later
+-spec series_attributes(ets:table(), #stream{}, integer()) -> [binary()].
+series_attributes(MetricsTab, #stream{id=Id, reader=ReaderId}, Generation) ->
+    lists:usort(ets:select(MetricsTab, [{Pattern, [{'>=', '$2', {const, Generation}}], ['$1']}
+                                        || Pattern <- row_patterns({Id, '$1', ReaderId, '$2'})])).
+
+-spec lookup_row(ets:table(), otel_aggregation:key()) -> [tuple()].
+lookup_row(MetricsTab, Key) ->
+    ets:lookup(MetricsTab, Key).
+
+-spec insert_row(ets:table(), tuple(), otel_aggregation:key()) -> true.
+insert_row(MetricsTab, Row, Key) ->
+    ets:insert(MetricsTab, setelement(2, Row, Key)).
+
+-spec delete_row(ets:table(), ets:table(), otel_aggregation:key()) -> ok.
+delete_row(MetricsTab, ExemplarsTab, Key) ->
+    true = ets:delete(MetricsTab, Key),
+    delete_exemplars(ExemplarsTab, Key).
+
+row_patterns(Key) ->
+    [erlang:make_tuple(record_info(size, sum_aggregation), '_', [{1, sum_aggregation}, {2, Key}]),
+     erlang:make_tuple(record_info(size, last_value_aggregation), '_', [{1, last_value_aggregation}, {2, Key}]),
+     erlang:make_tuple(record_info(size, explicit_histogram_aggregation), '_',
+                       [{1, explicit_histogram_aggregation}, {2, Key}])].
+
+delete_exemplars(ExemplarsTab, Key) ->
+    _ = ets:select_delete(ExemplarsTab, [{{Key, '_'}, [], [true]},
+                                         {{{Key, '_'}, '_'}, [], [true]}]),
     ok.
 
 -type callback() :: {otel_instrument:callback(), otel_instrument:callback_args(),
@@ -118,7 +172,11 @@ lookup_instrument(InstrumentsTab, Meter, Name) ->
             undefined
     end.
 
--spec lookup_explicit_histogram_bucket_counts(ets:table(), otel_aggregation:stream_id(), opentelemetry:attributes_map(), reference(), number()) -> counters:counters_ref().
+-spec lookup_sum_checkpoint(ets:table(), otel_aggregation:key()) -> number().
+lookup_sum_checkpoint(MetricsTab, Key) ->
+    ets_lookup_element(MetricsTab, Key, #sum_aggregation.checkpoint, 0).
+
+-spec lookup_explicit_histogram_bucket_counts(ets:table(), otel_aggregation:stream_id(), binary(), reference(), number()) -> counters:counters_ref().
 lookup_explicit_histogram_bucket_counts(Table, StreamId, Attributes, ReaderId, Generation) ->
     ets_lookup_element(Table, {StreamId, Attributes, ReaderId, Generation}, #explicit_histogram_aggregation.bucket_counts, false).
 

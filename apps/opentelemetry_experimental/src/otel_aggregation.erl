@@ -13,7 +13,7 @@
 
 -type stream_id() :: {opentelemetry:instrumentation_scope(), otel_instrument:name(), reference() | undefined}.
 
--type key() :: {stream_id(), opentelemetry:attributes_map(), reference(), number()}.
+-type key() :: {stream_id(), binary(), reference(), number()}.
 
 -type options() :: map().
 
@@ -26,7 +26,7 @@
 %% the aggregation module in the metrics table.
 -callback init(Stream, Attributes) -> Aggregation when
       Stream :: #stream{},
-      Attributes :: opentelemetry:attributes_map(),
+      Attributes :: binary(),
       Aggregation :: t().
 
 -callback aggregate(Ctx, Table, ExemplarTable, Stream, Value, Attributes, DroppedAttributes) -> boolean() when
@@ -35,7 +35,7 @@
       ExemplarTable :: ets:table(),
       Stream :: #stream{},
       Value :: number(),
-      Attributes :: opentelemetry:attributes_map(),
+      Attributes :: binary(),
       DroppedAttributes :: opentelemetry:attributes_map().
 
 -callback collect(Table, ExemplarTable, Stream, Generation) -> tuple() when
@@ -48,16 +48,16 @@ maybe_init_aggregate(Ctx, MetricsTab, ExemplarsTab, Stream=#stream{aggregation_m
                                                                    attribute_keys=AttributeKeys},
                      Value, Attributes) ->
     {FilteredAttributes, DroppedAttributes} = filter_attributes(AttributeKeys, Attributes),
-    case AggregationModule:aggregate(Ctx, MetricsTab, ExemplarsTab, Stream, Value, term_to_binary(FilteredAttributes), DroppedAttributes) of
-        true ->
-            true;
-        false ->
-            %% entry doesn't exist, create it and rerun the aggregate function
-            Metric = AggregationModule:init(Stream, term_to_binary(FilteredAttributes)),
-            %% don't overwrite a possible concurrent measurement doing the same
-            _ = ets:insert_new(MetricsTab, Metric),
-            AggregationModule:aggregate(Ctx, MetricsTab, ExemplarsTab, Stream, Value, term_to_binary(FilteredAttributes), DroppedAttributes)
-    end.
+    SeriesAttributes = term_to_binary(FilteredAttributes),
+    _ = AggregationModule:aggregate(Ctx, MetricsTab, ExemplarsTab, Stream, Value, SeriesAttributes, DroppedAttributes)
+        orelse begin
+                   %% entry doesn't exist, create it and rerun the aggregate function
+                   Metric = AggregationModule:init(Stream, SeriesAttributes),
+                   %% don't overwrite a possible concurrent measurement doing the same
+                   _ = ets:insert_new(MetricsTab, Metric),
+                   AggregationModule:aggregate(Ctx, MetricsTab, ExemplarsTab, Stream, Value, SeriesAttributes, DroppedAttributes)
+               end,
+    SeriesAttributes.
 
 filter_attributes(undefined, Attributes) ->
     {Attributes, #{}};

@@ -208,19 +208,11 @@ collect(Tab, ExemplarsTab, Stream=#stream{id=Id,
     checkpoint(Tab, Stream, Generation),
 
     %% eqwalizer:ignore matchspecs mess with the typing
-    Select = [{#sum_aggregation{key={Id, '_', ReaderId, '$1'}, _='_'},
-               [{'=<', '$1', {const, Generation}}],
-               ['$_']}],
-    {AttributesAggregation, Older} =
-        lists:partition(fun(#sum_aggregation{key={_, _, _, G}}) -> G =:= Generation end, ets:select(Tab, Select)),
-    %% a stream skipped while its callback raised keeps an older generation than
-    %% Generation-1, so each series is compared to its newest older row
-    Previous = maps:from_list([{Attributes, Checkpoint}
-                               || #sum_aggregation{key={_, Attributes, _, _}, checkpoint=Checkpoint}
-                                      <- lists:keysort(#sum_aggregation.key, Older)]),
+    Select = [{#sum_aggregation{key={Id, '_', ReaderId, Generation}, _='_'}, [], ['$_']}],
+    AttributesAggregation = ets:select(Tab, Select),
     Result = #sum{aggregation_temporality=Temporality,
                   is_monotonic=IsMonotonic,
-                  datapoints=[datapoint(Previous, ExemplarReservoir, ExemplarsTab, CollectionStartTime, InstrumentTemporality, Temporality, SumAgg) || SumAgg <- AttributesAggregation]},
+                  datapoints=[datapoint(Tab, ExemplarReservoir, ExemplarsTab, CollectionStartTime, InstrumentTemporality, Temporality, SumAgg) || SumAgg <- AttributesAggregation]},
 
     %% would be nice to do this in the reader so its not duplicated in each aggregator
     maybe_delete_old_generation(Tab, Id, ReaderId, Generation),
@@ -241,7 +233,7 @@ maybe_delete_old_generation(Tab, Id, ReaderId, Generation) ->
     ets:select_delete(Tab, Select).
 
 %% nothing special to do if the instrument temporality and view temporality are the same
-datapoint(_Previous, ExemplarReservoir, ExemplarsTab, CollectionStartTime, Temporality, Temporality, #sum_aggregation{key=Key={_, Attributes, _, _},
+datapoint(_Tab, ExemplarReservoir, ExemplarsTab, CollectionStartTime, Temporality, Temporality, #sum_aggregation{key=Key={_, Attributes, _, _},
                                                                                                                  start_time=StartTime,
                                                                                                                  checkpoint=Value}) ->
     Exemplars = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, Key),
@@ -255,7 +247,7 @@ datapoint(_Previous, ExemplarReservoir, ExemplarsTab, CollectionStartTime, Tempo
       };
 %% converting an instrument of delta temporality to cumulative means we need to add the
 %% previous value to the current because the actual value is only a delta
-datapoint(_Previous, ExemplarReservoir, ExemplarsTab, Time, _, ?TEMPORALITY_CUMULATIVE, #sum_aggregation{key=Key={_Id, Attributes, _ReaderId, _Generation},
+datapoint(_Tab, ExemplarReservoir, ExemplarsTab, Time, _, ?TEMPORALITY_CUMULATIVE, #sum_aggregation{key=Key={_Id, Attributes, _ReaderId, _Generation},
                                                                                                     start_time=StartTime,
                                                                                                     previous_checkpoint=PreviousCheckpoint,
                                                                                                     checkpoint=Value}) ->
@@ -270,12 +262,14 @@ datapoint(_Previous, ExemplarReservoir, ExemplarsTab, Time, _, ?TEMPORALITY_CUMU
       };
 %% converting an instrument of cumulative temporality to delta means subtracting the
 %% value of the previous collection, if one exists.
-datapoint(Previous, ExemplarReservoir, ExemplarsTab, Time, _, ?TEMPORALITY_DELTA, #sum_aggregation{key=Key={_, Attributes, _, _},
+%% because we use a generation counter to reset delta aggregates the previous value
+%% has to be looked up with an ets lookup of the previous generation
+datapoint(Tab, ExemplarReservoir, ExemplarsTab, Time, _, ?TEMPORALITY_DELTA, #sum_aggregation{key=Key={Id, Attributes, ReaderId, Generation},
                                                                                               start_time=StartTime,
                                                                                               checkpoint=Value}) ->
     %% can't use `previous_checkpoint' because delta metrics have their generation changed
     %% at each collection
-    PreviousCheckpoint = maps:get(Attributes, Previous, 0),
+    PreviousCheckpoint = otel_metrics_tables:lookup_sum_checkpoint(Tab, {Id, Attributes, ReaderId, Generation - 1}),
     Exemplars = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, Key),
     #datapoint{
        attributes=binary_to_term(Attributes),

@@ -36,7 +36,8 @@ init([Name, Resource, Opts]) ->
     MeterServerRegName = list_to_atom(lists:concat([otel_meter_provider, "_", Name])),
 
     MetricReaderSup = #{id => otel_metric_reader_sup,
-                        start => {otel_metric_reader_sup, start_link, [MeterServerRegName, Opts]},
+                        start => {otel_metric_reader_sup, start_link,
+                                  [MeterServerRegName, [{make_ref(), Reader} || Reader <- maps:get(readers, Opts, [])]]},
                         restart => permanent,
                         shutdown => infinity,
                         type => supervisor,

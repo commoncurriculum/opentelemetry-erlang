@@ -237,7 +237,7 @@ handle_call({add_metric_reader, ReaderId, ReaderPid, DefaultAggregationMapping, 
                            DefaultAggregationMapping,
                            Temporality),
 
-    _ = update_streams(InstrumentsTab, StreamsTab, MetricsTab, ExemplarsTab, Views, [Reader], ExemplarsEnabled, ExemplarFilter),
+    _ = update_streams(InstrumentsTab, StreamsTab, Views, [Reader], ExemplarsEnabled, ExemplarFilter),
 
     {reply, {CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Resource, Producers}, State#state{readers=[Reader | Readers]}};
 handle_call(resource, _From, State=#state{resource=Resource}) ->
@@ -247,11 +247,9 @@ handle_call({add_instrument, Instrument}, _From, State=#state{readers=Readers,
                                                               instruments_tab=InstrumentsTab,
                                                               callbacks_tab=CallbacksTab,
                                                               streams_tab=StreamsTab,
-                                                              metrics_tab=MetricsTab,
-                                                              exemplars_tab=ExemplarsTab,
                                                               exemplars_enabled=ExemplarsEnabled,
                                                               exemplar_filter=ExemplarFilter}) ->
-    _ = add_instrument_(InstrumentsTab, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Instrument, Views, Readers, ExemplarsEnabled, ExemplarFilter),
+    _ = add_instrument_(InstrumentsTab, CallbacksTab, StreamsTab, Instrument, Views, Readers, ExemplarsEnabled, ExemplarFilter),
     {reply, ok, State};
 handle_call({register_callback, Instruments, Callback, CallbackArgs}, _From, State=#state{callbacks_tab=CallbacksTab}) ->
     true = otel_metrics_tables:insert_callback(CallbacksTab, Callback, CallbackArgs, Instruments),
@@ -295,14 +293,12 @@ code_change(State) ->
 
 %%
 
-add_view_(Name, Criteria, Config, InstrumentsTab, StreamsTab, Readers, Views, State=#state{metrics_tab=MetricsTab,
-                                                                                          exemplars_tab=ExemplarsTab,
-                                                                                          exemplars_enabled=ExemplarsEnabled,
+add_view_(Name, Criteria, Config, InstrumentsTab, StreamsTab, Readers, Views, State=#state{exemplars_enabled=ExemplarsEnabled,
                                                                                           exemplar_filter=ExemplarFilter}) ->
     case otel_view:new(Name, Criteria, Config) of
         {ok, NewView} ->
             Views1 = [NewView | Views],
-            _ = update_streams(InstrumentsTab, StreamsTab, MetricsTab, ExemplarsTab, Views1, Readers, ExemplarsEnabled, ExemplarFilter),
+            _ = update_streams(InstrumentsTab, StreamsTab, Views1, Readers, ExemplarsEnabled, ExemplarFilter),
             {reply, true, State#state{views=Views1}};
         {error, named_wildcard_view} ->
             {reply, false, State}
@@ -325,13 +321,13 @@ new_view(ViewConfig) ->
     end.
 
 %% Match the Instrument to views and then store a per-Reader aggregation for the View
-add_instrument_(InstrumentsTab, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab,
+add_instrument_(InstrumentsTab, CallbacksTab, StreamsTab,
                 Instrument=#instrument{meter={_, Meter=#meter{}},
                                        name=Name}, Views, Readers, ExemplarsEnabled, ExemplarFilter) ->
     case otel_metrics_tables:insert_instrument(InstrumentsTab, Meter, Name, Instrument) of
         true ->
             insert_instrument_callback(CallbacksTab, Instrument),
-            update_streams_(Instrument, StreamsTab, MetricsTab, ExemplarsTab, Views, Readers, ExemplarsEnabled, ExemplarFilter);
+            update_streams_(Instrument, StreamsTab, Views, Readers, ExemplarsEnabled, ExemplarFilter);
         false ->
             ?LOG_INFO("Instrument ~p already created. Ignoring attempt to create Instrument with the same name in the same Meter.", [Name]),
             ok
@@ -344,13 +340,11 @@ insert_instrument_callback(CallbacksTab, Instrument=#instrument{callback=Callbac
     true = otel_metrics_tables:insert_callback(CallbacksTab, Callback, CallbackArgs, Instrument),
     ok.
 
-update_streams(InstrumentsTab, StreamsTab, MetricsTab, ExemplarsTab, Views, Readers, ExemplarsEnabled, ExemplarFilter) ->
+update_streams(InstrumentsTab, StreamsTab, Views, Readers, ExemplarsEnabled, ExemplarFilter) ->
     otel_metrics_tables:foreach_instrument(InstrumentsTab,
                                            fun(Instrument) ->
                                                    update_streams_(Instrument,
                                                                    StreamsTab,
-                                                                   MetricsTab,
-                                                                   ExemplarsTab,
                                                                    Views,
                                                                    Readers,
                                                                    ExemplarsEnabled,
@@ -358,8 +352,7 @@ update_streams(InstrumentsTab, StreamsTab, MetricsTab, ExemplarsTab, Views, Read
                                            end).
 
 update_streams_(Instrument=#instrument{meter={_, Meter=#meter{}},
-                                       name=Name}, StreamsTab, MetricsTab, ExemplarsTab,
-                Views, Readers, ExemplarsEnabled, ExemplarFilter) ->
+                                       name=Name}, StreamsTab, Views, Readers, ExemplarsEnabled, ExemplarFilter) ->
     ViewMatches = otel_view:match_instrument_to_views(Instrument, Views, ExemplarsEnabled, ExemplarFilter),
     Existing = otel_metrics_tables:match_streams(StreamsTab, Meter, Name),
     lists:foreach(fun(Reader=#reader{id=ReaderId}) ->
@@ -369,7 +362,7 @@ update_streams_(Instrument=#instrument{meter={_, Meter=#meter{}},
                           CurrentIds = [Id || #stream{id=Id} <- Current],
                           [true = otel_metrics_tables:insert_stream(StreamsTab, Meter, Name, M)
                            || M=#stream{id=Id} <- Matches, not lists:member(Id, CurrentIds)],
-                          [ok = otel_metrics_tables:delete_stream(StreamsTab, MetricsTab, ExemplarsTab, Meter, Name, S)
+                          [true = otel_metrics_tables:retire_stream(StreamsTab, Meter, Name, S)
                            || S=#stream{id=Id} <- Current, not lists:member(Id, MatchIds)]
                   end, Readers).
 
