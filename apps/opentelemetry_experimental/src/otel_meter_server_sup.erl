@@ -19,8 +19,7 @@
 
 -behaviour(supervisor).
 
--export([start_link/3,
-         provider_pid/1]).
+-export([start_link/3]).
 
 -export([init/1]).
 
@@ -28,16 +27,6 @@
 
 start_link(Name, Resource, Opts) ->
     supervisor:start_link(?MODULE, [Name, Resource, Opts]).
-
--spec provider_pid(supervisor:sup_ref()) -> pid() | restarting | undefined.
-provider_pid(SupPid) ->
-    Children = supervisor:which_children(SupPid),
-    case lists:keyfind(otel_meter_server, 1, Children) of
-        {_, Child, _, _} ->
-            Child;
-        false ->
-            undefined
-    end.
 
 init([Name, Resource, Opts]) ->
     SupFlags = #{strategy => rest_for_one, %% restart the readers if the server dies
@@ -47,7 +36,7 @@ init([Name, Resource, Opts]) ->
     MeterServerRegName = list_to_atom(lists:concat([otel_meter_provider, "_", Name])),
 
     MetricReaderSup = #{id => otel_metric_reader_sup,
-                        start => {otel_metric_reader_sup, start_link, [self(), Opts]},
+                        start => {otel_metric_reader_sup, start_link, [MeterServerRegName, Opts]},
                         restart => permanent,
                         shutdown => infinity,
                         type => supervisor,

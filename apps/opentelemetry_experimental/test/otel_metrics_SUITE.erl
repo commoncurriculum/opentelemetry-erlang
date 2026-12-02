@@ -124,7 +124,8 @@ all() ->
      async_attribute_removal, sync_cumulative_histogram, simple_fixed_exemplars,
      float_simple_fixed_exemplars, explicit_histogram_exemplars, trace_based_exemplars,
      observable_exemplars, simple_producer, fail_name_instrument_lookup,
-     force_flush_outlasting_the_call_timeout
+     force_flush_outlasting_the_call_timeout, callback_registered_before_a_reader_registers,
+     repeated_callback_registration_converges, measurement_recorded_as_the_application_starts
     ].
 
 init_per_suite(Config) ->
@@ -348,6 +349,11 @@ end_per_testcase(_, _Config) ->
     ok = application:stop(opentelemetry_experimental),
     application:unload(opentelemetry_experimental),
     ok.
+
+reader_sup() ->
+    [{_, ProviderSup, _, _}] = supervisor:which_children(otel_meter_provider_sup),
+    {_, ReaderSup, _, _} = lists:keyfind(otel_metric_reader_sup, 1, supervisor:which_children(ProviderSup)),
+    ReaderSup.
 
 default_resource(_Config) ->
     Resource = otel_meter_provider:resource(),
@@ -987,9 +993,7 @@ kill_reader(_Config) ->
     %% killer the reader to test that it isn't lost when the reader restarts
     ?assertEqual(ok, otel_counter:add(Ctx, Meter, CounterName, 4, #{<<"c">> => <<"b">>})),
 
-    [{_, ProviderSupPid, _, _}] = supervisor:which_children(otel_meter_provider_sup),
-    {_, ReaderSup, _, _} = lists:keyfind(otel_metric_reader_sup, 1, supervisor:which_children(ProviderSupPid)),
-
+    ReaderSup = reader_sup(),
     [ReaderPid] = [Pid || {_, Pid, _, _} <- supervisor:which_children(ReaderSup), is_pid(Pid)],
     erlang:exit(ReaderPid, kill),
 
@@ -1051,6 +1055,7 @@ kill_server(_Config) ->
     %% wait until process has died and born again
     ?UNTIL(erlang:whereis(?GLOBAL_METER_PROVIDER_REG_NAME) =/= CurrentPid),
     ?UNTIL(erlang:whereis(?GLOBAL_METER_PROVIDER_REG_NAME) =/= undefined),
+    ?UNTIL(otel_meter_server:get_readers() =/= []),
 
     %% TODO: Agh! need to supervise ETS tables so meter servers can crash and not then
     %% lose all existing Instrument/View matches
@@ -2404,6 +2409,72 @@ force_flush_outlasting_the_call_timeout(_Config) ->
     end,
     ?assertEqual(ok, otel_meter_server:force_flush()),
     ?assertEqual(Server, whereis(?GLOBAL_METER_PROVIDER_REG_NAME)).
+
+callback_registered_before_a_reader_registers(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    Counter = otel_observable_counter:create(Meter, a_observable_counter, #{}),
+    otel_meter:register_callback(Meter, [Counter],
+                                 fun(_) -> [{a_observable_counter, [{4, #{}}]}] end, []),
+
+    ReaderId = make_ref(),
+    ReaderConfig = #{exporter => {otel_metric_exporter_pid, {late_reader, self()}},
+                     default_temporality_mapping => default_temporality_mapping()},
+    {ok, _} = supervisor:start_child(reader_sup(),
+                                     #{id => ReaderId,
+                                       start => {otel_metric_reader, start_link,
+                                                 [ReaderId, ?GLOBAL_METER_PROVIDER_REG_NAME, ReaderConfig]}}),
+
+    otel_meter_server:force_flush(),
+
+    receive
+        {late_reader, #metric{name=a_observable_counter, data=#sum{datapoints=Datapoints}}} ->
+            ?assertMatch([#datapoint{value=4}], Datapoints)
+    after
+        5000 -> ct:fail(no_export)
+    end.
+
+repeated_callback_registration_converges(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    Counter = otel_observable_counter:create(Meter, a_observable_counter, #{}),
+    Self = self(),
+    Callback = fun(_) -> Self ! callback_ran, [{a_observable_counter, [{4, #{}}]}] end,
+    Server = whereis(?GLOBAL_METER_PROVIDER_REG_NAME),
+    ok = otel_meter:register_callback(Meter, [Counter], Callback, []),
+    true = erlang:garbage_collect(Server),
+    {memory, Before} = erlang:process_info(Server, memory),
+
+    _ = [ok = otel_meter:register_callback(Meter, [Counter], Callback, []) || _ <- lists:seq(1, 10000)],
+
+    true = erlang:garbage_collect(Server),
+    {memory, After} = erlang:process_info(Server, memory),
+    ?assert(After - Before < 1000000, {Before, After}),
+
+    otel_meter_server:force_flush(),
+    ?assertMatch([#datapoint{value=4}], receive_datapoints(a_observable_counter)),
+    ?assertEqual(1, count_received(callback_ran)).
+
+measurement_recorded_as_the_application_starts(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    _ = otel_meter:create_counter(Meter, a_counter, #{}),
+    ?assertEqual(ok, otel_counter:add(otel_ctx:new(), Meter, a_counter, 3, #{})),
+
+    otel_meter_server:force_flush(),
+
+    ?assertMatch([#datapoint{value=3}], receive_datapoints(a_counter)).
+
+receive_datapoints(Name) ->
+    receive
+        {otel_metric, #metric{name=Name, data=#sum{datapoints=Datapoints}}} -> Datapoints
+    after
+        5000 -> ct:fail({no_export, Name})
+    end.
+
+count_received(Message) ->
+    receive
+        Message -> 1 + count_received(Message)
+    after
+        0 -> 0
+    end.
 
 init({blocking, Pid}) ->
     {ok, Pid}.
