@@ -211,21 +211,28 @@ collect_metrics(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId, Fe
     Observations = otel_observables:run_callbacks(otel_metrics_tables:callbacks(CallbacksTab),
                                                   ReaderId, StreamsTab, MetricsTab, ExemplarsTab),
     Generation = inc_checkpoint_generation(ReaderId),
-    {Metrics, Skipped} =
+    %% A stream retired while this walk is under way can be met first as active
+    %% and then as retiring. Its final collection is left to the next walk.
+    {Metrics, Skipped, _Collected} =
         otel_metrics_tables:fold_streams(
           fun(_, #stream{reader=Id}, Acc) when Id =/= ReaderId ->
                   Acc;
-             (retiring, Stream=#stream{aggregation_module=AggregationModule}, {Metrics, Skipped}) ->
-                  Data = AggregationModule:collect(MetricsTab, ExemplarsTab, Stream, Generation),
-                  ok = otel_metrics_tables:delete_retired_stream(StreamsTab, MetricsTab, ExemplarsTab, Stream),
-                  {[metric(Stream, Data) || has_datapoints(Data)] ++ Metrics, Skipped};
-             (active, #stream{aggregation_module=otel_aggregation_drop}, Acc) ->
-                  Acc;
-             (active, Stream, {Metrics, Skipped}) ->
+             (retiring, Stream=#stream{id=Id, aggregation_module=AggregationModule}, Acc={Metrics, Skipped, Collected}) ->
+                  case maps:is_key(Id, Collected) of
+                      true ->
+                          Acc;
+                      false ->
+                          Data = AggregationModule:collect(MetricsTab, ExemplarsTab, Stream, Generation),
+                          ok = otel_metrics_tables:delete_retired_stream(StreamsTab, MetricsTab, ExemplarsTab, Stream),
+                          {[metric(Stream, Data) || has_datapoints(Data)] ++ Metrics, Skipped, Collected}
+                  end;
+             (active, #stream{id=Id, aggregation_module=otel_aggregation_drop}, {Metrics, Skipped, Collected}) ->
+                  {Metrics, Skipped, Collected#{Id => true}};
+             (active, Stream=#stream{id=Id}, {Metrics, Skipped, Collected}) ->
                   {Data, Gaps} = otel_observation_gaps:collect(MetricsTab, ExemplarsTab, Stream, Generation,
                                                                Fed, Observations),
-                  {[metric(Stream, Data) | Metrics], Gaps ++ Skipped}
-          end, {[], []}, StreamsTab),
+                  {[metric(Stream, Data) | Metrics], Gaps ++ Skipped, Collected#{Id => true}}
+          end, {[], [], #{}}, StreamsTab),
     {Metrics, otel_observation_gaps:fed(Fed, Observations, Skipped)}.
 
 has_datapoints({}) -> false;

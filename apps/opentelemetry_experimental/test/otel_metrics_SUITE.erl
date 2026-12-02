@@ -142,7 +142,7 @@ all() ->
      raising_gauge_callback_keeps_a_healthy_callbacks_series,
      raising_histogram_callback_keeps_a_healthy_callbacks_series,
      raising_callback_leaves_no_exemplars, restarting_the_reader_supervisor_keeps_each_readers_rows,
-     collect_grows_linearly_with_streams
+     collect_grows_linearly_with_streams, a_stream_retired_during_a_collection_is_exported_once_more
     ].
 
 init_per_suite(Config) ->
@@ -281,6 +281,18 @@ init_per_testcase(Cumulative, Config) when Cumulative =:= a_view_added_later_kee
 init_per_testcase(Exemplars, Config) when Exemplars =:= a_retired_stream_leaves_no_exemplars;
                                           Exemplars =:= raising_callback_leaves_no_exemplars ->
     init_per_testcase(observable_exemplars, Config);
+init_per_testcase(a_stream_retired_during_a_collection_is_exported_once_more, Config) ->
+    application:load(opentelemetry_experimental),
+    ok = application:set_env(opentelemetry_experimental, readers,
+                             [#{module => otel_metric_reader,
+                                config => #{exporter => {otel_metric_exporter_pid, self()},
+                                            default_temporality_mapping =>
+                                                maps:put(?KIND_COUNTER, ?TEMPORALITY_CUMULATIVE, default_temporality_mapping()),
+                                            default_aggregation_mapping =>
+                                                maps:put(?KIND_COUNTER, retire_on_collect_aggregation,
+                                                         otel_aggregation:default_mapping())}}]),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
+    Config;
 init_per_testcase(raising_callback_with_delta_and_cumulative_readers, Config) ->
     application:load(opentelemetry_experimental),
     ok = application:set_env(opentelemetry_experimental, readers,
@@ -2016,18 +2028,47 @@ restarting_the_reader_supervisor_keeps_each_readers_rows(_Config) ->
 
     ok.
 
-%% Collecting four times the streams takes four times as long when each
-%% stream's collect reads only its own rows, and sixteen times as long when
-%% it scans every stream's rows. The bound is the geometric mean of the two.
+%% Collecting four times the streams costs four times the work when each
+%% stream's collect reads only its own rows, and sixteen times when it scans
+%% every stream's rows. The bound is the geometric mean of the two. Work is
+%% the reader's reductions, which ETS charges per object a select examines and
+%% which, unlike wall time, a loaded machine doesn't change.
 collect_grows_linearly_with_streams(_Config) ->
     Meter = opentelemetry_experimental:get_meter(),
     [ReaderPid] = [Pid || {_, Pid, _, _} <- supervisor:which_children(reader_sup()), is_pid(Pid)],
     add_counters(Meter, 1, 250),
-    Small = median_collect_us(ReaderPid, 250),
+    Small = collect_reductions(ReaderPid, 250),
     add_counters(Meter, 251, 1000),
-    Large = median_collect_us(ReaderPid, 1000),
+    Large = collect_reductions(ReaderPid, 1000),
     ?assert(Large < 8 * Small, {Small, Large}),
     ok.
+
+%% Each counter's default stream is retired by its own collect, so the walk
+%% that collects it may come across it again as retiring. Whether it does
+%% depends on where the retiring entry hashes, which is why there are many.
+a_stream_retired_during_a_collection_is_exported_once_more(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    Names = [list_to_atom("counter_" ++ integer_to_list(N)) || N <- lists:seq(1, 32)],
+    [begin
+         _ = otel_counter:create(Meter, Name, #{}),
+         ok = otel_counter:add(otel_ctx:new(), Meter, Name, 1, #{})
+     end || Name <- Names],
+    Exported = fun() ->
+                       ok = otel_meter_server:force_flush(),
+                       Received = received_metric_names(),
+                       [length([N || N <- Received, N =:= Name]) || Name <- Names]
+               end,
+    Once = [1 || _ <- Names],
+    Never = [0 || _ <- Names],
+    ?assertEqual([Once, Once, Never], [Exported() || _ <- lists:seq(1, 3)]),
+    ok.
+
+received_metric_names() ->
+    receive
+        {otel_metric, #metric{name=Name}} -> [Name | received_metric_names()]
+    after
+        0 -> []
+    end.
 
 add_counters(Meter, From, To) ->
     [begin
@@ -2037,13 +2078,12 @@ add_counters(Meter, From, To) ->
      end || N <- lists:seq(From, To)],
     ok.
 
-median_collect_us(ReaderPid, Streams) ->
-    Times = lists:sort([begin
-                            {Us, ok} = timer:tc(otel_metric_reader, call_collect, [ReaderPid]),
-                            Streams = count_received_metrics(),
-                            Us
-                        end || _ <- lists:seq(1, 5)]),
-    lists:nth(3, Times).
+collect_reductions(ReaderPid, Streams) ->
+    {reductions, Before} = erlang:process_info(ReaderPid, reductions),
+    ok = otel_metric_reader:call_collect(ReaderPid),
+    {reductions, After} = erlang:process_info(ReaderPid, reductions),
+    Streams = count_received_metrics(),
+    After - Before.
 
 count_received_metrics() ->
     receive
