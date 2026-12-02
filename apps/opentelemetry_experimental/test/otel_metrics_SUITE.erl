@@ -118,14 +118,32 @@ all() ->
      kill_reader, kill_server, observable_counter, observable_updown_counter, observable_gauge,
      multi_instrument_callback, multi_instrument_callback_macros,
      using_macros, float_counter, float_updown_counter, float_histogram,
-     sync_filtered_attributes, async_filtered_attributes, delta_observable_counter,
-     bad_observable_return, default_resource, histogram_aggregation_options, advisory_params,
+     sync_filtered_attributes, a_view_added_later_matches_like_a_configured_one,
+     async_filtered_attributes, delta_observable_counter,
+     bad_observable_return, raising_observable_callback, raising_delta_observable_callback,
+     raising_callback_does_not_export_a_dropped_series, raising_callback_raises_again,
+     raising_multi_instrument_callback, raising_after_reader_restart,
+     raising_callback_merged_by_attribute_keys, raising_cumulative_callback_merged_by_attribute_keys,
+     raising_cumulative_callback_on_the_same_series, raising_cumulative_updown_callback_merged_by_attribute_keys,
+     raising_gauge_callback_merged_by_attribute_keys, raising_callback_with_delta_and_cumulative_readers,
+     raising_callback_beside_a_sync_counter_in_another_meter, raising_callback_renamed_onto_a_sync_counter,
+     raising_callback_beside_a_wildcard_drop_view, raising_cumulative_callback_beside_a_wildcard_drop_view,
+     sync_counter_in_a_raising_callback, random_raises_export_the_observed_total,
+     two_views_with_the_same_name_keep_their_own_series,
+     default_resource, histogram_aggregation_options, advisory_params,
      sync_delta_histogram, async_cumulative_page_faults, async_delta_page_faults,
      async_attribute_removal, sync_cumulative_histogram, simple_fixed_exemplars,
      float_simple_fixed_exemplars, explicit_histogram_exemplars, trace_based_exemplars,
      observable_exemplars, simple_producer, fail_name_instrument_lookup,
      force_flush_outlasting_the_call_timeout, callback_registered_before_a_reader_registers,
-     repeated_callback_registration_converges, measurement_recorded_as_the_application_starts
+     repeated_callback_registration_converges, measurement_recorded_as_the_application_starts,
+     a_view_added_later_keeps_unexported_delta_increments, a_view_added_later_keeps_the_cumulative_total,
+     a_retired_stream_leaves_no_exemplars, raising_callback_keeps_a_monotonic_delta_non_negative,
+     raising_gauge_callback_keeps_a_healthy_callbacks_series,
+     raising_histogram_callback_keeps_a_healthy_callbacks_series,
+     raising_callback_leaves_no_exemplars, restarting_the_reader_supervisor_keeps_each_readers_rows,
+     collect_grows_linearly_with_streams, a_stream_retired_during_a_collection_is_exported_once_more,
+     exemplar_collect_grows_linearly_with_streams
     ].
 
 init_per_suite(Config) ->
@@ -244,6 +262,52 @@ init_per_testcase(async_delta_page_faults, Config) ->
 
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
+    Config;
+init_per_testcase(Delta, Config) when Delta =:= raising_delta_observable_callback;
+                                     Delta =:= raising_callback_does_not_export_a_dropped_series;
+                                     Delta =:= raising_callback_raises_again;
+                                     Delta =:= raising_multi_instrument_callback;
+                                     Delta =:= raising_callback_merged_by_attribute_keys;
+                                     Delta =:= raising_after_reader_restart;
+                                     Delta =:= raising_callback_beside_a_sync_counter_in_another_meter;
+                                     Delta =:= raising_callback_renamed_onto_a_sync_counter;
+                                     Delta =:= raising_callback_beside_a_wildcard_drop_view;
+                                     Delta =:= random_raises_export_the_observed_total;
+                                     Delta =:= two_views_with_the_same_name_keep_their_own_series;
+                                     Delta =:= raising_callback_keeps_a_monotonic_delta_non_negative ->
+    init_per_testcase(delta_observable_counter, Config);
+init_per_testcase(Cumulative, Config) when Cumulative =:= a_view_added_later_keeps_the_cumulative_total;
+                                           Cumulative =:= collect_grows_linearly_with_streams ->
+    init_per_testcase(cumulative_counter, Config);
+init_per_testcase(Exemplars, Config) when Exemplars =:= a_retired_stream_leaves_no_exemplars;
+                                          Exemplars =:= raising_callback_leaves_no_exemplars ->
+    init_per_testcase(observable_exemplars, Config);
+init_per_testcase(exemplar_collect_grows_linearly_with_streams, Config) ->
+    application:load(opentelemetry_experimental),
+    ok = application:set_env(opentelemetry_experimental, exemplars_enabled, true),
+    ok = application:set_env(opentelemetry_experimental, exemplar_filter, always_on),
+    init_per_testcase(cumulative_counter, Config);
+init_per_testcase(a_stream_retired_during_a_collection_is_exported_once_more, Config) ->
+    application:load(opentelemetry_experimental),
+    ok = application:set_env(opentelemetry_experimental, readers,
+                             [#{module => otel_metric_reader,
+                                config => #{exporter => {otel_metric_exporter_pid, self()},
+                                            default_temporality_mapping =>
+                                                maps:put(?KIND_COUNTER, ?TEMPORALITY_CUMULATIVE, default_temporality_mapping()),
+                                            default_aggregation_mapping =>
+                                                maps:put(?KIND_COUNTER, retire_on_collect_aggregation,
+                                                         otel_aggregation:default_mapping())}}]),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
+    Config;
+init_per_testcase(raising_callback_with_delta_and_cumulative_readers, Config) ->
+    application:load(opentelemetry_experimental),
+    ok = application:set_env(opentelemetry_experimental, readers,
+                             [#{module => otel_metric_reader,
+                                config => #{exporter => {otel_metric_exporter_pid, {Tag, self()}},
+                                            default_temporality_mapping =>
+                                                maps:put(?KIND_OBSERVABLE_COUNTER, Temporality, default_temporality_mapping())}}
+                              || {Tag, Temporality} <- [{delta, ?TEMPORALITY_DELTA}, {cumulative, ?TEMPORALITY_CUMULATIVE}]]),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
     Config;
 init_per_testcase(delta_observable_counter, Config) ->
     DeltaObservableCounterTemporality = maps:put(?KIND_OBSERVABLE_COUNTER, ?TEMPORALITY_DELTA, default_temporality_mapping()),
@@ -1277,13 +1341,25 @@ sync_filtered_attributes(_Config) ->
     ?assertEqual(ok, otel_counter:add(Ctx, Meter, CounterName, 5, #{a => 1, b => 2})),
     ?assertEqual(ok, ?counter_add(CounterName, 5, #{a => 1, b => 2, c => 3})),
 
-    otel_meter_server:force_flush(),
+    ?assertEqual([[[{12, #{a => 1, b => 2}}], not_exported]],
+                 flush_points([{otel_metric, view_a}, {otel_metric, CounterName}], 1)),
 
-    ?assertSumReceive(CounterName, CounterDesc, kb,
-                      [{7, #{a => 1, b => 2, c => 3}}, {5, #{a => 1, b => 2}}]),
-    ?assertSumReceive(view_a, CounterDesc, kb,
-                      [{12, #{a => 1, b => 2}}]),
+    ok.
 
+a_view_added_later_matches_like_a_configured_one(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    _ = otel_counter:create(Meter, a_counter, #{}),
+    ok = otel_counter:add(otel_ctx:new(), Meter, a_counter, 3, #{}),
+    ?assertEqual([[[{3, #{}}]]], flush_points([{otel_metric, a_counter}], 1)),
+    DefaultStream = stream_id(a_counter),
+    ?assert(otel_meter_server:add_view(view_a, #{instrument_name => a_counter}, #{})),
+    ?assert(otel_meter_server:add_view(view_b, #{instrument_name => another_counter}, #{})),
+    ok = otel_counter:add(otel_ctx:new(), Meter, a_counter, 5, #{}),
+
+    ?assertEqual([[[{5, #{}}], not_exported]],
+                 flush_points([{otel_metric, view_a}, {otel_metric, a_counter}], 1)),
+    ?assertEqual([], [Row || Row <- ets:tab2list(metrics_otel_meter_provider_global),
+                             element(1, element(2, Row)) =:= DefaultStream]),
 
     ok.
 
@@ -1406,6 +1482,647 @@ bad_observable_return(_Config) ->
     ?assertSumReceive(CounterName2, <<"observable counter 2 description">>, kb, [{8, #{}}]),
 
     ok.
+
+raising_observable_callback(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter}, #{})),
+    ?assert(otel_meter_server:add_view(#{instrument_name => b_observable_counter}, #{})),
+
+    _ = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                             fun(_Args) -> error(callback_crashed) end,
+                                             [],
+                                             #{description => <<"raises">>, unit => kb}),
+    _ = otel_meter:create_observable_counter(Meter, b_observable_counter,
+                                             fun(_Args) -> [{8, #{}}] end,
+                                             [],
+                                             #{description => <<"observes">>, unit => kb}),
+
+    otel_meter_server:force_flush(),
+    ?assertSumReceive(b_observable_counter, <<"observes">>, kb, [{8, #{}}]),
+
+    otel_meter_server:force_flush(),
+    ?assertSumReceive(b_observable_counter, <<"observes">>, kb, [{8, #{}}]),
+
+    ok.
+
+raising_delta_observable_callback(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum})),
+
+    Calls = atomics:new(1, []),
+    Counter = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                                   fun(_Args) ->
+                                                           case atomics:add_get(Calls, 1, 1) of
+                                                               1 -> [{10, #{a => 1}}];
+                                                               2 -> error(callback_crashed);
+                                                               3 -> [{15, #{a => 1}}];
+                                                               _ -> [{16, #{a => 1}}]
+                                                           end
+                                                   end,
+                                                   [],
+                                                   #{description => <<"raises once">>, unit => kb}),
+    Other = atomics:new(1, []),
+    otel_meter:register_callback(Meter, [Counter],
+                                 fun(_Args) ->
+                                         [{a_observable_counter, [{atomics:add_get(Other, 1, 1), #{b => 1}}]}]
+                                 end, []),
+
+    ?assertEqual([[{1, #{b => 1}}, {10, #{a => 1}}],
+                  [{1, #{b => 1}}],
+                  [{1, #{b => 1}}, {5, #{a => 1}}],
+                  [{1, #{a => 1}}, {1, #{b => 1}}]],
+                 [Sums || [Sums] <- flush_sums([a_observable_counter], 4)]),
+
+    ok.
+
+raising_callback_merged_by_attribute_keys(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum,
+                                         attribute_keys => [a]})),
+
+    Calls = atomics:new(1, []),
+    Counter = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                                   fun(_Args) ->
+                                                           case atomics:add_get(Calls, 1, 1) of
+                                                               1 -> [{10, #{a => 1, src => a}}];
+                                                               2 -> error(callback_crashed);
+                                                               3 -> [{15, #{a => 1, src => a}}];
+                                                               _ -> [{16, #{a => 1, src => a}}]
+                                                           end
+                                                   end,
+                                                   [],
+                                                   #{description => <<"raises once">>, unit => kb}),
+    otel_meter:register_callback(Meter, [Counter],
+                                 fun(_Args) ->
+                                         [{a_observable_counter, [{100, #{a => 1, src => b}}]}]
+                                 end, []),
+
+    ?assertEqual([[{110, #{a => 1}}], [], [{5, #{a => 1}}], [{1, #{a => 1}}]],
+                 [Sums || [Sums] <- flush_sums([a_observable_counter], 4)]),
+
+    ok.
+
+raising_callback_does_not_export_a_dropped_series(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum})),
+
+    Calls = atomics:new(1, []),
+    Counter = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                                   fun(_Args) ->
+                                                           case atomics:add_get(Calls, 1, 1) of
+                                                               1 -> [{10, #{a => 1}}];
+                                                               2 -> error(callback_crashed);
+                                                               3 -> [{15, #{a => 1}}];
+                                                               _ -> [{16, #{a => 1}}]
+                                                           end
+                                                   end,
+                                                   [],
+                                                   #{description => <<"raises once">>, unit => kb}),
+    OtherCalls = atomics:new(1, []),
+    otel_meter:register_callback(Meter, [Counter],
+                                 fun(_Args) ->
+                                         case atomics:add_get(OtherCalls, 1, 1) of
+                                             1 -> [{a_observable_counter, [{50, #{b => 1}}]}];
+                                             _ -> []
+                                         end
+                                 end, []),
+
+    ?assertEqual([[{10, #{a => 1}}, {50, #{b => 1}}],
+                  [],
+                  [{5, #{a => 1}}],
+                  [{1, #{a => 1}}]],
+                 [Sums || [Sums] <- flush_sums([a_observable_counter], 4)]),
+
+    ok.
+
+raising_after_reader_restart(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum})),
+
+    Calls = atomics:new(1, []),
+    _ = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                             fun(_Args) ->
+                                                     case atomics:add_get(Calls, 1, 1) of
+                                                         1 -> [{10, #{}}];
+                                                         2 -> [{12, #{}}];
+                                                         3 -> error(callback_crashed);
+                                                         _ -> [{15, #{}}]
+                                                     end
+                                             end,
+                                             [],
+                                             #{description => <<"raises after restart">>, unit => kb}),
+
+    BeforeRestart = flush_sums([a_observable_counter], 2),
+
+    [{_, ProviderSupPid, _, _}] = supervisor:which_children(otel_meter_provider_sup),
+    {_, ReaderSup, _, _} = lists:keyfind(otel_metric_reader_sup, 1, supervisor:which_children(ProviderSupPid)),
+    [ReaderPid] = [Pid || {_, Pid, _, _} <- supervisor:which_children(ReaderSup), is_pid(Pid)],
+    erlang:exit(ReaderPid, kill),
+    ?UNTIL([Pid || {_, Pid, _, _} <- supervisor:which_children(ReaderSup),
+                   is_pid(Pid), Pid =/= ReaderPid] =/= []),
+
+    ?assertEqual([[[{10, #{}}]], [[{2, #{}}]], [[]], [[{3, #{}}]]],
+                 BeforeRestart ++ flush_sums([a_observable_counter], 2)),
+
+    ok.
+
+raising_callback_raises_again(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum})),
+
+    Calls = atomics:new(1, []),
+    _ = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                             fun(_Args) ->
+                                                     case atomics:add_get(Calls, 1, 1) of
+                                                         1 -> [{10, #{a => 1}}];
+                                                         N when N =< 3 -> error(callback_crashed);
+                                                         4 -> [{15, #{a => 1}}];
+                                                         _ -> [{16, #{a => 1}}]
+                                                     end
+                                             end,
+                                             [],
+                                             #{description => <<"raises twice">>, unit => kb}),
+
+    ?assertEqual([[{10, #{a => 1}}], [], [], [{5, #{a => 1}}], [{1, #{a => 1}}]],
+                 [Sums || [Sums] <- flush_sums([a_observable_counter], 5)]),
+
+    ok.
+
+raising_multi_instrument_callback(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum})),
+    ?assert(otel_meter_server:add_view(#{instrument_name => b_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum})),
+
+    A = otel_meter:create_observable_counter(Meter, a_observable_counter, fun(_Args) -> [] end, [], #{}),
+    B = otel_meter:create_observable_counter(Meter, b_observable_counter, fun(_Args) -> [] end, [], #{}),
+    Calls = atomics:new(1, []),
+    otel_meter:register_callback(Meter, [A, B],
+                                 fun(_Args) ->
+                                         case atomics:add_get(Calls, 1, 1) of
+                                             1 -> [{a_observable_counter, [{10, #{}}]}, {b_observable_counter, [{100, #{}}]}];
+                                             2 -> error(callback_crashed);
+                                             _ -> [{a_observable_counter, [{15, #{}}]}, {b_observable_counter, [{150, #{}}]}]
+                                         end
+                                 end, []),
+
+    ?assertEqual([[[{10, #{}}], [{100, #{}}]],
+                  [[], []],
+                  [[{5, #{}}], [{50, #{}}]]],
+                 flush_sums([a_observable_counter, b_observable_counter], 3)),
+
+    ok.
+
+raising_cumulative_callback_merged_by_attribute_keys(_Config) ->
+    ?assertEqual([[{110, #{a => 1}}], [], [{115, #{a => 1}}], [{116, #{a => 1}}]],
+                 [Sums || [Sums] <- raise_into_merged_series(fun otel_meter:create_observable_counter/5,
+                                                             [{otel_metric, a_observable}])]),
+    ok.
+
+raising_cumulative_updown_callback_merged_by_attribute_keys(_Config) ->
+    ?assertEqual([[{110, #{a => 1}}], [], [{115, #{a => 1}}], [{116, #{a => 1}}]],
+                 [Sums || [Sums] <- raise_into_merged_series(fun otel_meter:create_observable_updowncounter/5,
+                                                             [{otel_metric, a_observable}])]),
+    ok.
+
+raising_gauge_callback_merged_by_attribute_keys(_Config) ->
+    ?assertMatch([[[_]], [[]], [[_]], [[_]]],
+                 raise_into_merged_series(fun otel_meter:create_observable_gauge/5,
+                                          [{otel_metric, a_observable}])),
+    ok.
+
+raising_callback_with_delta_and_cumulative_readers(_Config) ->
+    ?assertEqual([[[{110, #{a => 1}}], [{110, #{a => 1}}]],
+                  [[], []],
+                  [[{5, #{a => 1}}], [{115, #{a => 1}}]],
+                  [[{1, #{a => 1}}], [{116, #{a => 1}}]]],
+                 raise_into_merged_series(fun otel_meter:create_observable_counter/5,
+                                          [{delta, a_observable}, {cumulative, a_observable}])),
+    ok.
+
+raising_cumulative_callback_on_the_same_series(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    Calls = atomics:new(1, []),
+    Counter = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                                   fun(_Args) ->
+                                                           case atomics:add_get(Calls, 1, 1) of
+                                                               1 -> [{10, #{}}];
+                                                               2 -> error(callback_crashed);
+                                                               _ -> [{15, #{}}]
+                                                           end
+                                                   end, [], #{}),
+    otel_meter:register_callback(Meter, [Counter],
+                                 fun(_Args) -> [{a_observable_counter, [{100, #{}}]}] end, []),
+
+    ?assertEqual([[{110, #{}}], [], [{115, #{}}]],
+                 [Sums || [Sums] <- flush_sums([a_observable_counter], 3)]),
+
+    ok.
+
+raising_callback_beside_a_sync_counter_in_another_meter(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    OtherMeter = opentelemetry_experimental:get_meter(opentelemetry:instrumentation_scope(<<"other">>, <<>>, <<>>)),
+    ?assertEqual([[{3, #{s => 1}}, {10, #{o => 1}}], [{4, #{s => 1}}], [{5, #{o => 1}}, {5, #{s => 1}}]],
+                 raise_beside_a_sync_counter(Meter, shared_name,
+                                             fun(Callback) ->
+                                                     otel_meter:create_observable_counter(OtherMeter, shared_name, Callback, [], #{})
+                                             end)),
+    ok.
+
+raising_callback_renamed_onto_a_sync_counter(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(sync_counter, #{instrument_name => a_observable_counter}, #{})),
+    ?assertEqual([[{3, #{s => 1}}, {10, #{o => 1}}], [{4, #{s => 1}}], [{5, #{o => 1}}, {5, #{s => 1}}]],
+                 raise_beside_a_sync_counter(Meter, sync_counter,
+                                             fun(Callback) ->
+                                                     otel_meter:create_observable_counter(Meter, a_observable_counter, Callback, [], #{})
+                                             end)),
+    ok.
+
+%% a sync counter adds 3, 4 and 5 while an observable counter exported under
+%% the same name observes 10, raises, then observes 15
+raise_beside_a_sync_counter(Meter, Name, CreateObservable) ->
+    _ = otel_meter:create_counter(Meter, Name, #{}),
+    Calls = atomics:new(1, []),
+    _ = CreateObservable(fun(_Args) ->
+                                 case atomics:add_get(Calls, 1, 1) of
+                                     1 -> [{10, #{o => 1}}];
+                                     2 -> error(callback_crashed);
+                                     _ -> [{15, #{o => 1}}]
+                                 end
+                         end),
+    [begin
+         ok = otel_counter:add(otel_ctx:new(), Meter, Name, N, #{s => 1}),
+         [Exported] = flush_points([{otel_metric, Name}, {otel_metric, Name}], 1),
+         lists:sort(lists:append([Points || Points <- Exported, is_list(Points)]))
+     end || N <- [3, 4, 5]].
+
+two_views_with_the_same_name_keep_their_own_series(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter}, #{})),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter}, #{attribute_keys => [a]})),
+    Calls = atomics:new(1, []),
+    _ = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                             fun(_Args) ->
+                                                     case atomics:add_get(Calls, 1, 1) of
+                                                         1 -> [{10, #{a => 1, b => 1}}];
+                                                         2 -> error(callback_crashed);
+                                                         _ -> [{15, #{a => 1, b => 1}}]
+                                                     end
+                                             end, [], #{}),
+
+    ?assertEqual([[[{10, #{a => 1}}], [{10, #{a => 1, b => 1}}]],
+                  [[], []],
+                  [[{5, #{a => 1}}], [{5, #{a => 1, b => 1}}]]],
+                 [lists:sort(Cycle) || Cycle <- flush_points([{otel_metric, a_observable_counter},
+                                                             {otel_metric, a_observable_counter}], 3)]),
+
+    ok.
+
+raising_callback_beside_a_wildcard_drop_view(_Config) ->
+    ?assertEqual([[{110, #{}}], [], [{5, #{}}], [{1, #{}}]],
+                 [Sums || [Sums] <- raise_beside_a_wildcard_drop_view()]),
+    ok.
+
+raising_cumulative_callback_beside_a_wildcard_drop_view(_Config) ->
+    ?assertEqual([[{110, #{}}], [], [{115, #{}}], [{116, #{}}]],
+                 [Sums || [Sums] <- raise_beside_a_wildcard_drop_view()]),
+    ok.
+
+raise_beside_a_wildcard_drop_view() ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => '*'}, #{aggregation_module => otel_aggregation_drop})),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum})),
+    Calls = atomics:new(1, []),
+    Counter = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                                   fun(_Args) ->
+                                                           case atomics:add_get(Calls, 1, 1) of
+                                                               1 -> [{10, #{}}];
+                                                               2 -> error(callback_crashed);
+                                                               3 -> [{15, #{}}];
+                                                               _ -> [{16, #{}}]
+                                                           end
+                                                   end, [], #{}),
+    otel_meter:register_callback(Meter, [Counter],
+                                 fun(_Args) -> [{a_observable_counter, [{100, #{}}]}] end, []),
+    flush_sums([a_observable_counter], 4).
+
+sync_counter_in_a_raising_callback(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    Counter = otel_meter:create_counter(Meter, a_counter, #{}),
+    otel_meter:register_callback(Meter, [Counter], fun(_Args) -> error(callback_crashed) end, []),
+
+    ?assertEqual([[{1, #{}}], [{2, #{}}], [{3, #{}}]],
+                 [begin
+                      ok = otel_counter:add(otel_ctx:new(), Meter, a_counter, N, #{}),
+                      [[Sums]] = flush_sums([a_counter], 1),
+                      Sums
+                  end || N <- [1, 2, 3]]),
+
+    ok.
+
+random_raises_export_the_observed_total(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    rand:seed(exsss, {1, 2, 3}),
+    Raises = list_to_tuple([rand:uniform(3) =:= 1 || _ <- lists:seq(1, 200)]),
+    Calls = atomics:new(1, []),
+    Counter = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                                   fun(_Args) ->
+                                                           N = atomics:add_get(Calls, 1, 1),
+                                                           case element(N, Raises) of
+                                                               true -> error(callback_crashed);
+                                                               false -> [{observed_total(N), #{a => 1}}]
+                                                           end
+                                                   end, [], #{}),
+    Other = atomics:new(1, []),
+    otel_meter:register_callback(Meter, [Counter],
+                                 fun(_Args) -> [{a_observable_counter, [{atomics:add_get(Other, 1, 3), #{b => 1}}]}] end, []),
+
+    Exported = lists:append([Sums || [Sums] <- flush_sums([a_observable_counter], 200), is_list(Sums)]),
+    LastObserved = lists:last([N || N <- lists:seq(1, 200), not element(N, Raises)]),
+    ?assertEqual({observed_total(LastObserved), 3 * LastObserved},
+                 {lists:sum([V || {V, #{a := 1}} <- Exported]), lists:sum([V || {V, #{b := 1}} <- Exported])}),
+    ?assertEqual([], [P || P = {V, _} <- Exported, V < 0]),
+
+    ok.
+
+observed_total(N) ->
+    lists:sum([I rem 5 + 1 || I <- lists:seq(1, N)]).
+
+%% A reports 10, raises, then 15 and 16, while B reports 100 into the
+%% same series once a view keeps only attribute `a'. Each reader runs the
+%% callbacks, so A's step is set per collection rather than per call.
+raise_into_merged_series(Create, Series) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable},
+                                       #{attribute_keys => [a]})),
+    Step = atomics:new(1, []),
+    Instrument = Create(Meter, a_observable,
+                        fun(_Args) ->
+                                case atomics:get(Step, 1) of
+                                    1 -> [{10, #{a => 1, src => a}}];
+                                    2 -> error(callback_crashed);
+                                    3 -> [{15, #{a => 1, src => a}}];
+                                    4 -> [{16, #{a => 1, src => a}}]
+                                end
+                        end, [], #{}),
+    otel_meter:register_callback(Meter, [Instrument],
+                                 fun(_Args) -> [{a_observable, [{100, #{a => 1, src => b}}]}] end, []),
+    lists:append([begin
+                      atomics:put(Step, 1, N),
+                      flush_points(Series, 1)
+                  end || N <- lists:seq(1, 4)]).
+
+flush_sums(Names, Count) ->
+    flush_points([{otel_metric, Name} || Name <- Names], Count).
+
+%% force_flush returns once every reader has exported, so a metric not in the
+%% mailbox by then was not exported
+flush_points(Series, Count) ->
+    [begin
+         otel_meter_server:force_flush(),
+         [receive
+              {Tag, #metric{name=Name, data=Data}} ->
+                  lists:sort(points(Data))
+          after 0 ->
+                  not_exported
+          end || {Tag, Name} <- Series]
+     end || _ <- lists:seq(1, Count)].
+
+points(#sum{datapoints=Datapoints}) ->
+    [{V, Attributes} || #datapoint{value=V, attributes=Attributes} <- Datapoints];
+points(#gauge{datapoints=Datapoints}) ->
+    [{V, Attributes} || #datapoint{value=V, attributes=Attributes} <- Datapoints];
+points(#histogram{datapoints=Datapoints}) ->
+    [{Sum, Attributes} || #histogram_datapoint{sum=Sum, attributes=Attributes} <- Datapoints].
+
+a_view_added_later_keeps_unexported_delta_increments(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    _ = otel_counter:create(Meter, a_counter, #{}),
+    ok = otel_counter:add(otel_ctx:new(), Meter, a_counter, 5, #{}),
+    DefaultStream = stream_id(a_counter),
+    ?assert(otel_meter_server:add_view(view_a, #{instrument_name => a_counter}, #{attribute_keys => []})),
+
+    ?assertEqual([[[{5, #{}}], []], [not_exported, []]],
+                 flush_points([{otel_metric, a_counter}, {otel_metric, view_a}], 2)),
+    ?assertEqual([], stream_rows(DefaultStream)),
+
+    ok.
+
+a_view_added_later_keeps_the_cumulative_total(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    _ = otel_counter:create(Meter, a_counter, #{}),
+    Add = fun(N) -> ok = otel_counter:add(otel_ctx:new(), Meter, a_counter, N, #{}) end,
+    Add(5),
+    ?assertEqual([[[{5, #{}}]]], flush_points([{otel_metric, a_counter}], 1)),
+    Add(2),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_counter}, #{})),
+    Add(1),
+
+    ?assertEqual([[[{1, #{}}], [{7, #{}}]], [not_exported, [{1, #{}}]]],
+                 [lists:sort(Cycle) || Cycle <- flush_points([{otel_metric, a_counter}, {otel_metric, a_counter}], 2)]),
+
+    ok.
+
+a_retired_stream_leaves_no_exemplars(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    _ = otel_counter:create(Meter, a_counter, #{}),
+    ok = otel_counter:add(otel_ctx:new(), Meter, a_counter, 5, #{a => 1}),
+    [#stream{id=Id, reader=ReaderId, exemplar_reservoir=Reservoir}] =
+        [S || {_, S=#stream{name=a_counter}} <- ets:tab2list(streams_otel_meter_provider_global)],
+    ?assert(otel_meter_server:add_view(view_a, #{instrument_name => a_counter}, #{})),
+    %% a measurement that read the stream before the view lands in the generation after the next collect
+    LateSeries = {Id, term_to_binary(#{}), ReaderId, otel_metric_reader:checkpoint_generation(ReaderId) + 1},
+    _ = otel_metric_exemplar_reservoir:offer(otel_ctx:new(), Reservoir, exemplars_otel_meter_provider_global,
+                                             LateSeries, 1, #{a => 1}),
+
+    ?assertMatch([[[{5, #{}}], _]], flush_points([{otel_metric, a_counter}, {otel_metric, view_a}], 1)),
+    ?assertEqual([], [Row || Row <- ets:tab2list(exemplars_otel_meter_provider_global),
+                             element(1, exemplar_series(Row)) =:= Id]),
+
+    ok.
+
+raising_callback_keeps_a_monotonic_delta_non_negative(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    Calls = atomics:new(1, []),
+    Counter = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                                   fun(_Args) ->
+                                                           case atomics:add_get(Calls, 1, 1) of
+                                                               1 -> [{1, #{a => 1}}];
+                                                               2 -> error(callback_crashed);
+                                                               _ -> [{3, #{a => 1}}]
+                                                           end
+                                                   end, [], #{}),
+    Other = atomics:new(1, []),
+    otel_meter:register_callback(Meter, [Counter],
+                                 fun(_Args) ->
+                                         case atomics:add_get(Other, 1, 1) of
+                                             1 -> [{a_observable_counter, [{50, #{b => 1}}]}];
+                                             2 -> [];
+                                             _ -> [{a_observable_counter, [{2, #{b => 1}}]}]
+                                         end
+                                 end, []),
+
+    ?assertEqual([[{1, #{a => 1}}, {50, #{b => 1}}], [], [{2, #{a => 1}}, {2, #{b => 1}}]],
+                 [Sums || [Sums] <- flush_sums([a_observable_counter], 3)]),
+
+    ok.
+
+raising_gauge_callback_keeps_a_healthy_callbacks_series(_Config) ->
+    ?assertEqual([[{1, #{a => 1}}, {7, #{b => 1}}], [{14, #{b => 1}}], [{1, #{a => 1}}, {21, #{b => 1}}]],
+                 raise_beside_a_healthy_callback()),
+    ok.
+
+raising_histogram_callback_keeps_a_healthy_callbacks_series(_Config) ->
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable},
+                                       #{aggregation_module => otel_aggregation_histogram_explicit})),
+    ?assertEqual([[{1, #{a => 1}}, {7, #{b => 1}}], [{14, #{b => 1}}], [{1, #{a => 1}}, {21, #{b => 1}}]],
+                 raise_beside_a_healthy_callback()),
+    ok.
+
+%% the gauge's own callback reports `a' and raises on the second collection,
+%% while another callback reports `b' as 7, 14 and 21
+raise_beside_a_healthy_callback() ->
+    Meter = opentelemetry_experimental:get_meter(),
+    Calls = atomics:new(1, []),
+    Gauge = otel_meter:create_observable_gauge(Meter, a_observable,
+                                               fun(_Args) ->
+                                                       case atomics:add_get(Calls, 1, 1) of
+                                                           2 -> error(callback_crashed);
+                                                           _ -> [{1, #{a => 1}}]
+                                                       end
+                                               end, [], #{}),
+    Healthy = atomics:new(1, []),
+    otel_meter:register_callback(Meter, [Gauge],
+                                 fun(_Args) -> [{a_observable, [{7 * atomics:add_get(Healthy, 1, 1), #{b => 1}}]}] end, []),
+    [Points || [Points] <- flush_points([{otel_metric, a_observable}], 3)].
+
+raising_callback_leaves_no_exemplars(_Config) ->
+    _ = raise_into_merged_series(fun otel_meter:create_observable_counter/5, [{otel_metric, a_observable}]),
+    ?assertEqual([], [Series || Row <- ets:tab2list(exemplars_otel_meter_provider_global),
+                                Series <- [exemplar_series(Row)],
+                                not ets:member(metrics_otel_meter_provider_global, Series)]),
+    ok.
+
+restarting_the_reader_supervisor_keeps_each_readers_rows(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    _ = otel_counter:create(Meter, a_counter, #{}),
+    ok = otel_counter:add(otel_ctx:new(), Meter, a_counter, 3, #{}),
+    ReaderSup = reader_sup(),
+    erlang:exit(ReaderSup, kill),
+    ?UNTIL(begin
+               NewReaderSup = reader_sup(),
+               NewReaderSup =/= ReaderSup andalso
+                   [Pid || {_, Pid, _, _} <- supervisor:which_children(NewReaderSup), is_pid(Pid)] =/= []
+           end),
+    ok = otel_counter:add(otel_ctx:new(), Meter, a_counter, 4, #{}),
+
+    ?assertEqual([[[{7, #{}}]]], flush_points([{otel_metric, a_counter}], 1)),
+    Streams = ets:tab2list(streams_otel_meter_provider_global),
+    ?assertMatch([_], Streams),
+    ReaderIds = [ReaderId || {_, #stream{reader=ReaderId}} <- Streams],
+    ?assertEqual([], [Row || Row <- ets:tab2list(metrics_otel_meter_provider_global),
+                             not lists:member(element(3, element(2, Row)), ReaderIds)]),
+
+    ok.
+
+%% Collecting four times the streams costs four times the work when each
+%% stream's collect reads only its own rows, and sixteen times when it scans
+%% every stream's rows. The bound is the geometric mean of the two. Work is
+%% the reader's reductions, which ETS charges per object a select examines and
+%% which, unlike wall time, a loaded machine doesn't change.
+collect_grows_linearly_with_streams(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    [ReaderPid] = [Pid || {_, Pid, _, _} <- supervisor:which_children(reader_sup()), is_pid(Pid)],
+    add_counters(Meter, 1, 250),
+    Small = collect_reductions(ReaderPid, 250),
+    add_counters(Meter, 251, 1000),
+    Large = collect_reductions(ReaderPid, 1000),
+    ?assert(Large < 8 * Small, {Small, Large}),
+    ok.
+
+%% As above, with an exemplar on every series: collecting a datapoint's
+%% exemplars reads only that series' exemplars, not every series'.
+exemplar_collect_grows_linearly_with_streams(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    [ReaderPid] = [Pid || {_, Pid, _, _} <- supervisor:which_children(reader_sup()), is_pid(Pid)],
+    add_counters(Meter, 1, 250),
+    Small = collect_reductions(ReaderPid, 250),
+    add_counters(Meter, 251, 1000),
+    record_counters(Meter, 1, 250),
+    Large = collect_reductions(ReaderPid, 1000),
+    ?assert(Large < 8 * Small, {Small, Large}),
+    ok.
+
+%% Each counter's default stream is retired by its own collect, so the walk
+%% that collects it may come across it again as retiring. Whether it does
+%% depends on where the retiring entry hashes, which is why there are many.
+a_stream_retired_during_a_collection_is_exported_once_more(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    Names = [list_to_atom("counter_" ++ integer_to_list(N)) || N <- lists:seq(1, 32)],
+    [begin
+         _ = otel_counter:create(Meter, Name, #{}),
+         ok = otel_counter:add(otel_ctx:new(), Meter, Name, 1, #{})
+     end || Name <- Names],
+    Exported = fun() ->
+                       ok = otel_meter_server:force_flush(),
+                       Received = received_metric_names(),
+                       [length([N || N <- Received, N =:= Name]) || Name <- Names]
+               end,
+    Once = [1 || _ <- Names],
+    Never = [0 || _ <- Names],
+    ?assertEqual([Once, Once, Never], [Exported() || _ <- lists:seq(1, 3)]),
+    ok.
+
+received_metric_names() ->
+    receive
+        {otel_metric, #metric{name=Name}} -> [Name | received_metric_names()]
+    after
+        0 -> []
+    end.
+
+add_counters(Meter, From, To) ->
+    [_ = otel_counter:create(Meter, counter_name(N), #{}) || N <- lists:seq(From, To)],
+    record_counters(Meter, From, To).
+
+record_counters(Meter, From, To) ->
+    [ok = otel_counter:add(otel_ctx:new(), Meter, counter_name(N), 1, #{attribute => A})
+     || N <- lists:seq(From, To), A <- lists:seq(1, 8)],
+    ok.
+
+counter_name(N) ->
+    list_to_atom("counter_" ++ integer_to_list(N)).
+
+collect_reductions(ReaderPid, Streams) ->
+    {reductions, Before} = erlang:process_info(ReaderPid, reductions),
+    ok = otel_metric_reader:call_collect(ReaderPid),
+    {reductions, After} = erlang:process_info(ReaderPid, reductions),
+    Streams = count_received_metrics(),
+    After - Before.
+
+count_received_metrics() ->
+    receive
+        {otel_metric, #metric{}} -> 1 + count_received_metrics()
+    after
+        0 -> 0
+    end.
+
+stream_rows(StreamId) ->
+    [Row || Row <- ets:tab2list(metrics_otel_meter_provider_global), element(1, element(2, Row)) =:= StreamId].
+
+exemplar_series(Row) ->
+    case element(1, Row) of
+        {Series, _Bucket} -> Series;
+        Series -> Series
+    end.
 
 advisory_params(_Config) ->
     DefaultMeter = otel_meter_default,
@@ -2040,12 +2757,12 @@ simple_fixed_exemplars(_Config) ->
     %% exemplars for CBAttributes should be the min of 3
     %% (the number of measurements we made above) and MaxExemplars
     CBAttributesBinary = term_to_binary(CBAttributes),
-    [[Count]] = ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '$1'}),
+    [[Count]] = ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '$1'}),
     ?assertEqual(3, Count),
-    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}),
+    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}),
     %% collection deletes the objects
-    ?assertEqual([], ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '$1'})),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
     ?assertEqual(min(3, MaxExemplars), length(Matches)),
 
     %% bump generation
@@ -2062,15 +2779,15 @@ simple_fixed_exemplars(_Config) ->
     %% (the number of measurements we made above) and `MaxExemplars'
     Generation1 = 1,
 
-    [[Count1]] = ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation1}, '$1'}),
-    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {test_exemplar_counter, CBAttributesBinary, ReaderId, Generation1}),
+    [[Count1]] = ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation1}, '$1'}),
+    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation1}),
 
     %% check that attributes on exemplars are FGAttributes
     ?assertMatch(FGAttributes, (hd(Matches1))#exemplar.filtered_attributes),
 
     %% collection deletes the objects
-    ?assertEqual([], ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '$1'})),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
 
     ?assertEqual(TotalMeasurements, Count1),
     ?assertEqual(MaxExemplars, length(Matches1)),
@@ -2127,12 +2844,12 @@ float_simple_fixed_exemplars(_Config) ->
     %% exemplars for CBAttributes should be the min of 3
     %% (the number of measurements we made above) and MaxExemplars
     CBAttributesBinary = term_to_binary(CBAttributes),
-    [[Count]] = ets:match(ExemplarsTab, {{CounterName, CBAttributesBinary, ReaderId, Generation0}, '$1'}),
+    [[Count]] = ets:match(ExemplarsTab, {{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '$1'}),
     ?assertEqual(3, Count),
-    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {CounterName, CBAttributesBinary, ReaderId, Generation0}),
+    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}),
     %% collection deletes the objects
-    ?assertEqual([], ets:match(ExemplarsTab, {{CounterName, CBAttributesBinary, ReaderId, Generation0}, '$1'})),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{CounterName, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
     ?assertEqual(min(3, MaxExemplars), length(Matches)),
 
     otel_meter_server:force_flush(),
@@ -2148,12 +2865,12 @@ float_simple_fixed_exemplars(_Config) ->
     %% total number of exemplars for `CBAttributes' should be `MaxExemplars'
     %% (the number of measurements we made above) and `MaxExemplars'
     Generation1 = 1,
-    [[Count1]] = ets:match(ExemplarsTab, {{CounterName, CBAttributesBinary, ReaderId, Generation1}, '$1'}),
-    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {CounterName, CBAttributesBinary, ReaderId, Generation1}),
+    [[Count1]] = ets:match(ExemplarsTab, {{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation1}, '$1'}),
+    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(CounterName), CBAttributesBinary, ReaderId, Generation1}),
 
     %% collection deletes the objects
-    ?assertEqual([], ets:match(ExemplarsTab, {{CounterName, CBAttributesBinary, ReaderId, Generation0}, '$1'})),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{CounterName, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
 
     ?assertEqual(TotalMeasurements, Count1),
     ?assertEqual(MaxExemplars, length(Matches1)),
@@ -2200,8 +2917,8 @@ explicit_histogram_exemplars(_Config) ->
     ExemplarReservoir = otel_metric_exemplar_reservoir:new(otel_metric_exemplar_reservoir_aligned_histogram, #{}, fun otel_metric_exemplar_filter:always_on/6),
 
     CBAttributesBinary = term_to_binary(CBAttributes),
-    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {CounterName, CBAttributesBinary, ReaderId, Generation0}),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{CounterName, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
     ?assertMatch([{exemplar,5, _, _ , _, _},
                   {exemplar,5.5, _, _ , _, _},
                   {exemplar,10.3, _, _ , _, _}], lists:sort(Matches)),
@@ -2287,12 +3004,12 @@ trace_based_exemplars(_Config) ->
 
     Generation1 = 1,
     CBAttributesBinary = term_to_binary(CBAttributes),
-    [[_Count1]] = ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation1}, '$1'}),
-    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {test_exemplar_counter, CBAttributesBinary, ReaderId, Generation1}),
+    [[_Count1]] = ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation1}, '$1'}),
+    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation1}),
 
     %% collection deletes the objects
-    ?assertEqual([], ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '$1'})),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
 
     %% default number of exemplars in SimpleFixedReservoir is the number of schedulers
     MaxExemplars = erlang:system_info(schedulers_online),
@@ -2519,3 +3236,7 @@ check_observer_results(MetricName, Expected) ->
 
 is_subset(List1, List2) ->
     sets:is_subset(sets:from_list(List1), sets:from_list(List2)).
+
+stream_id(Name) ->
+    [Id] = lists:usort([Id || {_, #stream{name=N, id=Id}} <- ets:tab2list(streams_otel_meter_provider_global), N =:= Name]),
+    Id.

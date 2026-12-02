@@ -297,8 +297,9 @@ add_view_(Name, Criteria, Config, InstrumentsTab, StreamsTab, Readers, Views, St
                                                                                           exemplar_filter=ExemplarFilter}) ->
     case otel_view:new(Name, Criteria, Config) of
         {ok, NewView} ->
-            _ = update_streams(InstrumentsTab, StreamsTab, [NewView], Readers, ExemplarsEnabled, ExemplarFilter),
-            {reply, true, State#state{views=[NewView | Views]}};
+            Views1 = [NewView | Views],
+            _ = update_streams(InstrumentsTab, StreamsTab, Views1, Readers, ExemplarsEnabled, ExemplarFilter),
+            {reply, true, State#state{views=Views1}};
         {error, named_wildcard_view} ->
             {reply, false, State}
     end.
@@ -353,9 +354,16 @@ update_streams(InstrumentsTab, StreamsTab, Views, Readers, ExemplarsEnabled, Exe
 update_streams_(Instrument=#instrument{meter={_, Meter=#meter{}},
                                        name=Name}, StreamsTab, Views, Readers, ExemplarsEnabled, ExemplarFilter) ->
     ViewMatches = otel_view:match_instrument_to_views(Instrument, Views, ExemplarsEnabled, ExemplarFilter),
-    lists:foreach(fun(Reader) ->
+    Existing = otel_metrics_tables:match_streams(StreamsTab, Meter, Name),
+    lists:foreach(fun(Reader=#reader{id=ReaderId}) ->
                           Matches = per_reader_aggregations(Reader, Instrument, ViewMatches),
-                          [true = otel_metrics_tables:insert_stream(StreamsTab, Meter, Name, M) || M <- Matches]
+                          MatchIds = [Id || #stream{id=Id} <- Matches],
+                          Current = [S || S=#stream{reader=R} <- Existing, R =:= ReaderId],
+                          CurrentIds = [Id || #stream{id=Id} <- Current],
+                          [true = otel_metrics_tables:insert_stream(StreamsTab, Meter, Name, M)
+                           || M=#stream{id=Id} <- Matches, not lists:member(Id, CurrentIds)],
+                          [true = otel_metrics_tables:retire_stream(StreamsTab, Meter, Name, S)
+                           || S=#stream{id=Id} <- Current, not lists:member(Id, MatchIds)]
                   end, Readers).
 
 metric_reader(ReaderId, ReaderPid, DefaultAggregationMapping, Temporality) ->

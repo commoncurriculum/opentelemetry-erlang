@@ -19,7 +19,8 @@
 
 -export([new/3,
          offer/6,
-         collect/3]).
+         collect/3,
+         take/2]).
 
 -record(exemplar_reservoir, {module :: module(),
                             state :: term(),
@@ -45,3 +46,12 @@ offer(Ctx, ExemplarReservoir=#exemplar_reservoir{module=Module,
 collect(#exemplar_reservoir{module=Module,
                            state=State}, ExemplarTab, Key) ->
     Module:collect(ExemplarTab, Key, State).
+
+%% `Key' is bound in the patterns, not compared in a guard, so each select is a
+%% range scan of the ordered exemplars table instead of a scan of all of it.
+-spec take(ets:table(), otel_aggregation:key()) -> [otel_metric_exemplar:exemplar()].
+take(ExemplarTab, Key) ->
+    Exemplars = ets:select(ExemplarTab, [{{{Key, '_'}, '$1'}, [], ['$1']}]),
+    _ = ets:select_delete(ExemplarTab, [{{{Key, '_'}, '_'}, [], [true]}]),
+    true = ets:delete(ExemplarTab, Key),
+    Exemplars.
