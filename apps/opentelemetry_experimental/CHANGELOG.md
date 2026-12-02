@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removing an `otel_log_handler` or calling the meter's `force_flush` no longer blocks logger or the meter server
 - `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` and `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` no longer crash the exporter
 - An observable callback that raises no longer crashes the metric reader; that collection exports none of its instruments' metrics, on every temporality and aggregation, and the next delta is taken from the last exported value
+- Streams that share a name (an instrument in another meter, a view renamed onto an instrument, two views of one instrument) keep separate metric rows instead of adding into each other and exporting the sum twice
+- `otel_meter_server:add_view` called after an instrument exists gives it the streams a view configured at start would: the default stream and its rows are removed once a view matches, and an unrelated view no longer adds one
 
 ## [opentelemetry_experimental/v0.6.0] - 2026-09-15
 

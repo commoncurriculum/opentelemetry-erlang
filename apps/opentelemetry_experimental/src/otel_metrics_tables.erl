@@ -26,6 +26,7 @@
 
          insert_instrument/4,
          insert_stream/4,
+         delete_stream/6,
          insert_callback/5,
          match_streams/3,
          foreach_instrument/2,
@@ -74,6 +75,15 @@ insert_instrument(InstrumentsTab, Meter, Name, Instrument) ->
 insert_stream(StreamsTab, Meter, Name, Stream) ->
     ets:insert(StreamsTab, {{Meter, Name}, Stream}).
 
+-spec delete_stream(ets:table(), ets:table(), ets:table(), #meter{}, atom(), #stream{}) -> ok.
+delete_stream(StreamsTab, MetricsTab, ExemplarsTab, Meter, Name, Stream=#stream{id=Id, reader=ReaderId}) ->
+    true = ets:delete_object(StreamsTab, {{Meter, Name}, Stream}),
+    _ = ets:select_delete(MetricsTab, [{'$1', [{'=:=', {element, 1, {element, 2, '$1'}}, {const, Id}},
+                                               {'=:=', {element, 3, {element, 2, '$1'}}, {const, ReaderId}}], [true]}]),
+    _ = ets:select_delete(ExemplarsTab, [{{{Id, '_', ReaderId, '_'}, '_'}, [], [true]},
+                                         {{{{Id, '_', ReaderId, '_'}, '_'}, '_'}, [], [true]}]),
+    ok.
+
 -spec insert_callback(ets:table(), reference(), otel_instrument:callback(),
                       otel_instrument:callback_args(), otel_instrument:t()) -> true.
 insert_callback(CallbacksTab, ReaderId, Callback, CallbackArgs, Instrument)->
@@ -100,9 +110,9 @@ lookup_instrument(InstrumentsTab, Meter, Name) ->
             undefined
     end.
 
--spec lookup_explicit_histogram_bucket_counts(ets:table(), atom(), opentelemetry:attributes_map(), reference(), number()) -> counters:counters_ref().
-lookup_explicit_histogram_bucket_counts(Table, Name, Attributes, ReaderId, Generation) ->
-    ets_lookup_element(Table, {Name, Attributes, ReaderId, Generation}, #explicit_histogram_aggregation.bucket_counts, false).
+-spec lookup_explicit_histogram_bucket_counts(ets:table(), otel_aggregation:stream_id(), opentelemetry:attributes_map(), reference(), number()) -> counters:counters_ref().
+lookup_explicit_histogram_bucket_counts(Table, StreamId, Attributes, ReaderId, Generation) ->
+    ets_lookup_element(Table, {StreamId, Attributes, ReaderId, Generation}, #explicit_histogram_aggregation.bucket_counts, false).
 
 -if(?OTP_RELEASE >= 26).
 ets_lookup_element(Tab, Key, Pos, Default) ->

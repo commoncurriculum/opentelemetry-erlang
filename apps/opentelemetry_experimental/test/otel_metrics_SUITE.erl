@@ -118,7 +118,8 @@ all() ->
      kill_reader, kill_server, observable_counter, observable_updown_counter, observable_gauge,
      multi_instrument_callback, multi_instrument_callback_macros,
      using_macros, float_counter, float_updown_counter, float_histogram,
-     sync_filtered_attributes, async_filtered_attributes, delta_observable_counter,
+     sync_filtered_attributes, a_view_added_later_matches_like_a_configured_one,
+     async_filtered_attributes, delta_observable_counter,
      bad_observable_return, raising_observable_callback, raising_delta_observable_callback,
      raising_callback_does_not_export_a_dropped_series, raising_callback_raises_again,
      raising_multi_instrument_callback, raising_after_reader_restart,
@@ -128,6 +129,7 @@ all() ->
      raising_callback_beside_a_sync_counter_in_another_meter, raising_callback_renamed_onto_a_sync_counter,
      raising_callback_beside_a_wildcard_drop_view, raising_cumulative_callback_beside_a_wildcard_drop_view,
      sync_counter_in_a_raising_callback, random_raises_export_the_observed_total,
+     two_views_with_the_same_name_keep_their_own_series,
      default_resource, histogram_aggregation_options, advisory_params,
      sync_delta_histogram, async_cumulative_page_faults, async_delta_page_faults,
      async_attribute_removal, sync_cumulative_histogram, simple_fixed_exemplars,
@@ -262,7 +264,8 @@ init_per_testcase(Delta, Config) when Delta =:= raising_delta_observable_callbac
                                      Delta =:= raising_callback_beside_a_sync_counter_in_another_meter;
                                      Delta =:= raising_callback_renamed_onto_a_sync_counter;
                                      Delta =:= raising_callback_beside_a_wildcard_drop_view;
-                                     Delta =:= random_raises_export_the_observed_total ->
+                                     Delta =:= random_raises_export_the_observed_total;
+                                     Delta =:= two_views_with_the_same_name_keep_their_own_series ->
     init_per_testcase(delta_observable_counter, Config);
 init_per_testcase(raising_callback_with_delta_and_cumulative_readers, Config) ->
     application:load(opentelemetry_experimental),
@@ -1302,13 +1305,25 @@ sync_filtered_attributes(_Config) ->
     ?assertEqual(ok, otel_counter:add(Ctx, Meter, CounterName, 5, #{a => 1, b => 2})),
     ?assertEqual(ok, ?counter_add(CounterName, 5, #{a => 1, b => 2, c => 3})),
 
-    otel_meter_server:force_flush(),
+    ?assertEqual([[[{12, #{a => 1, b => 2}}], not_exported]],
+                 flush_points([{otel_metric, view_a}, {otel_metric, CounterName}], 1)),
 
-    ?assertSumReceive(CounterName, CounterDesc, kb,
-                      [{7, #{a => 1, b => 2, c => 3}}, {5, #{a => 1, b => 2}}]),
-    ?assertSumReceive(view_a, CounterDesc, kb,
-                      [{12, #{a => 1, b => 2}}]),
+    ok.
 
+a_view_added_later_matches_like_a_configured_one(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    _ = otel_counter:create(Meter, a_counter, #{}),
+    ok = otel_counter:add(otel_ctx:new(), Meter, a_counter, 3, #{}),
+    ?assertEqual([[[{3, #{}}]]], flush_points([{otel_metric, a_counter}], 1)),
+    DefaultStream = stream_id(a_counter),
+    ?assert(otel_meter_server:add_view(view_a, #{instrument_name => a_counter}, #{})),
+    ?assert(otel_meter_server:add_view(view_b, #{instrument_name => another_counter}, #{})),
+    ok = otel_counter:add(otel_ctx:new(), Meter, a_counter, 5, #{}),
+
+    ?assertEqual([[[{5, #{}}], not_exported]],
+                 flush_points([{otel_metric, view_a}, {otel_metric, a_counter}], 1)),
+    ?assertEqual([], [Row || Row <- ets:tab2list(metrics_otel_meter_provider_global),
+                             element(1, element(2, Row)) =:= DefaultStream]),
 
     ok.
 
@@ -1678,30 +1693,60 @@ raising_cumulative_callback_on_the_same_series(_Config) ->
 raising_callback_beside_a_sync_counter_in_another_meter(_Config) ->
     Meter = opentelemetry_experimental:get_meter(),
     OtherMeter = opentelemetry_experimental:get_meter(opentelemetry:instrumentation_scope(<<"other">>, <<>>, <<>>)),
-    _ = otel_meter:create_counter(Meter, shared_name, #{}),
-    _ = otel_meter:create_observable_counter(OtherMeter, shared_name, raising_on_call(2, [{10, #{o => 1}}]), [], #{}),
-
-    ok = otel_counter:add(otel_ctx:new(), Meter, shared_name, 3, #{s => 1}),
-    Before = flush_points([{otel_metric, shared_name}, {otel_metric, shared_name}], 1),
-    ok = otel_counter:add(otel_ctx:new(), Meter, shared_name, 4, #{s => 1}),
-    Raising = flush_points([{otel_metric, shared_name}, {otel_metric, shared_name}], 1),
-
-    ?assertEqual(7, lists:sum([V || {V, #{s := 1}} <- lists:flatten(Before ++ Raising)])),
-
+    ?assertEqual([[{3, #{s => 1}}, {10, #{o => 1}}], [{4, #{s => 1}}], [{5, #{o => 1}}, {5, #{s => 1}}]],
+                 raise_beside_a_sync_counter(Meter, shared_name,
+                                             fun(Callback) ->
+                                                     otel_meter:create_observable_counter(OtherMeter, shared_name, Callback, [], #{})
+                                             end)),
     ok.
 
 raising_callback_renamed_onto_a_sync_counter(_Config) ->
     Meter = opentelemetry_experimental:get_meter(),
     ?assert(otel_meter_server:add_view(sync_counter, #{instrument_name => a_observable_counter}, #{})),
-    _ = otel_meter:create_counter(Meter, sync_counter, #{}),
-    _ = otel_meter:create_observable_counter(Meter, a_observable_counter, raising_on_call(2, [{10, #{o => 1}}]), [], #{}),
+    ?assertEqual([[{3, #{s => 1}}, {10, #{o => 1}}], [{4, #{s => 1}}], [{5, #{o => 1}}, {5, #{s => 1}}]],
+                 raise_beside_a_sync_counter(Meter, sync_counter,
+                                             fun(Callback) ->
+                                                     otel_meter:create_observable_counter(Meter, a_observable_counter, Callback, [], #{})
+                                             end)),
+    ok.
 
-    ok = otel_counter:add(otel_ctx:new(), Meter, sync_counter, 3, #{s => 1}),
-    Before = flush_points([{otel_metric, sync_counter}, {otel_metric, sync_counter}], 1),
-    ok = otel_counter:add(otel_ctx:new(), Meter, sync_counter, 4, #{s => 1}),
-    Raising = flush_points([{otel_metric, sync_counter}, {otel_metric, sync_counter}], 1),
+%% a sync counter adds 3, 4 and 5 while an observable counter exported under
+%% the same name observes 10, raises, then observes 15
+raise_beside_a_sync_counter(Meter, Name, CreateObservable) ->
+    _ = otel_meter:create_counter(Meter, Name, #{}),
+    Calls = atomics:new(1, []),
+    _ = CreateObservable(fun(_Args) ->
+                                 case atomics:add_get(Calls, 1, 1) of
+                                     1 -> [{10, #{o => 1}}];
+                                     2 -> error(callback_crashed);
+                                     _ -> [{15, #{o => 1}}]
+                                 end
+                         end),
+    [begin
+         ok = otel_counter:add(otel_ctx:new(), Meter, Name, N, #{s => 1}),
+         [Exported] = flush_points([{otel_metric, Name}, {otel_metric, Name}], 1),
+         lists:sort(lists:append([Points || Points <- Exported, is_list(Points)]))
+     end || N <- [3, 4, 5]].
 
-    ?assertEqual(7, lists:sum([V || {V, #{s := 1}} <- lists:flatten(Before ++ Raising)])),
+two_views_with_the_same_name_keep_their_own_series(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter}, #{})),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter}, #{attribute_keys => [a]})),
+    Calls = atomics:new(1, []),
+    _ = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                             fun(_Args) ->
+                                                     case atomics:add_get(Calls, 1, 1) of
+                                                         1 -> [{10, #{a => 1, b => 1}}];
+                                                         2 -> error(callback_crashed);
+                                                         _ -> [{15, #{a => 1, b => 1}}]
+                                                     end
+                                             end, [], #{}),
+
+    ?assertEqual([[[{10, #{a => 1}}], [{10, #{a => 1, b => 1}}]],
+                  [not_exported, not_exported],
+                  [[{5, #{a => 1}}], [{5, #{a => 1, b => 1}}]]],
+                 [lists:sort(Cycle) || Cycle <- flush_points([{otel_metric, a_observable_counter},
+                                                             {otel_metric, a_observable_counter}], 3)]),
 
     ok.
 
@@ -1776,15 +1821,6 @@ random_raises_export_the_observed_total(_Config) ->
 observed_total(N) ->
     lists:sum([I rem 5 + 1 || I <- lists:seq(1, N)]).
 
-raising_on_call(N, Observations) ->
-    Calls = atomics:new(1, []),
-    fun(_Args) ->
-            case atomics:add_get(Calls, 1, 1) of
-                N -> error(callback_crashed);
-                _ -> Observations
-            end
-    end.
-
 %% A reports 10, raises, then 15 and 16, while B reports 100 into the
 %% same series once a view keeps only attribute `a'. Each reader runs the
 %% callbacks, so A's step is set per collection rather than per call.
@@ -1809,7 +1845,6 @@ raise_into_merged_series(Create, Series) ->
                       flush_points(Series, 1)
                   end || N <- lists:seq(1, 4)]).
 
-%% sorted datapoints of each named sum metric, for each of Count collections
 flush_sums(Names, Count) ->
     flush_points([{otel_metric, Name} || Name <- Names], Count).
 
@@ -2464,12 +2499,12 @@ simple_fixed_exemplars(_Config) ->
     %% exemplars for CBAttributes should be the min of 3
     %% (the number of measurements we made above) and MaxExemplars
     CBAttributesBinary = term_to_binary(CBAttributes),
-    [[Count]] = ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '$1'}),
+    [[Count]] = ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '$1'}),
     ?assertEqual(3, Count),
-    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}),
+    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}),
     %% collection deletes the objects
-    ?assertEqual([], ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '$1'})),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
     ?assertEqual(min(3, MaxExemplars), length(Matches)),
 
     %% bump generation
@@ -2486,15 +2521,15 @@ simple_fixed_exemplars(_Config) ->
     %% (the number of measurements we made above) and `MaxExemplars'
     Generation1 = 1,
 
-    [[Count1]] = ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation1}, '$1'}),
-    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {test_exemplar_counter, CBAttributesBinary, ReaderId, Generation1}),
+    [[Count1]] = ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation1}, '$1'}),
+    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation1}),
 
     %% check that attributes on exemplars are FGAttributes
     ?assertMatch(FGAttributes, (hd(Matches1))#exemplar.filtered_attributes),
 
     %% collection deletes the objects
-    ?assertEqual([], ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '$1'})),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
 
     ?assertEqual(TotalMeasurements, Count1),
     ?assertEqual(MaxExemplars, length(Matches1)),
@@ -2551,12 +2586,12 @@ float_simple_fixed_exemplars(_Config) ->
     %% exemplars for CBAttributes should be the min of 3
     %% (the number of measurements we made above) and MaxExemplars
     CBAttributesBinary = term_to_binary(CBAttributes),
-    [[Count]] = ets:match(ExemplarsTab, {{CounterName, CBAttributesBinary, ReaderId, Generation0}, '$1'}),
+    [[Count]] = ets:match(ExemplarsTab, {{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '$1'}),
     ?assertEqual(3, Count),
-    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {CounterName, CBAttributesBinary, ReaderId, Generation0}),
+    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}),
     %% collection deletes the objects
-    ?assertEqual([], ets:match(ExemplarsTab, {{CounterName, CBAttributesBinary, ReaderId, Generation0}, '$1'})),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{CounterName, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
     ?assertEqual(min(3, MaxExemplars), length(Matches)),
 
     otel_meter_server:force_flush(),
@@ -2572,12 +2607,12 @@ float_simple_fixed_exemplars(_Config) ->
     %% total number of exemplars for `CBAttributes' should be `MaxExemplars'
     %% (the number of measurements we made above) and `MaxExemplars'
     Generation1 = 1,
-    [[Count1]] = ets:match(ExemplarsTab, {{CounterName, CBAttributesBinary, ReaderId, Generation1}, '$1'}),
-    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {CounterName, CBAttributesBinary, ReaderId, Generation1}),
+    [[Count1]] = ets:match(ExemplarsTab, {{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation1}, '$1'}),
+    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(CounterName), CBAttributesBinary, ReaderId, Generation1}),
 
     %% collection deletes the objects
-    ?assertEqual([], ets:match(ExemplarsTab, {{CounterName, CBAttributesBinary, ReaderId, Generation0}, '$1'})),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{CounterName, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
 
     ?assertEqual(TotalMeasurements, Count1),
     ?assertEqual(MaxExemplars, length(Matches1)),
@@ -2624,8 +2659,8 @@ explicit_histogram_exemplars(_Config) ->
     ExemplarReservoir = otel_metric_exemplar_reservoir:new(otel_metric_exemplar_reservoir_aligned_histogram, #{}, fun otel_metric_exemplar_filter:always_on/6),
 
     CBAttributesBinary = term_to_binary(CBAttributes),
-    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {CounterName, CBAttributesBinary, ReaderId, Generation0}),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{CounterName, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    Matches = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(CounterName), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
     ?assertMatch([{exemplar,5, _, _ , _, _},
                   {exemplar,5.5, _, _ , _, _},
                   {exemplar,10.3, _, _ , _, _}], lists:sort(Matches)),
@@ -2711,12 +2746,12 @@ trace_based_exemplars(_Config) ->
 
     Generation1 = 1,
     CBAttributesBinary = term_to_binary(CBAttributes),
-    [[_Count1]] = ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation1}, '$1'}),
-    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {test_exemplar_counter, CBAttributesBinary, ReaderId, Generation1}),
+    [[_Count1]] = ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation1}, '$1'}),
+    Matches1 = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, {stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation1}),
 
     %% collection deletes the objects
-    ?assertEqual([], ets:match(ExemplarsTab, {{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '$1'})),
-    ?assertEqual([], ets:match(ExemplarsTab, {{{test_exemplar_counter, CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '$1'})),
+    ?assertEqual([], ets:match(ExemplarsTab, {{{stream_id(test_exemplar_counter), CBAttributesBinary, ReaderId, Generation0}, '_'}, '$1'})),
 
     %% default number of exemplars in SimpleFixedReservoir is the number of schedulers
     MaxExemplars = erlang:system_info(schedulers_online),
@@ -2877,3 +2912,7 @@ check_observer_results(MetricName, Expected) ->
 
 is_subset(List1, List2) ->
     sets:is_subset(sets:from_list(List1), sets:from_list(List2)).
+
+stream_id(Name) ->
+    [Id] = lists:usort([Id || {_, #stream{name=N, id=Id}} <- ets:tab2list(streams_otel_meter_provider_global), N =:= Name]),
+    Id.

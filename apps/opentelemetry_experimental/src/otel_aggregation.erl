@@ -11,11 +11,14 @@
 -type t() :: otel_aggregation_drop:t() | otel_aggregation_sum:t() |
              otel_aggregation_last_value:t() | otel_aggregation_histogram_explicit:t().
 
--type key() :: {atom(), opentelemetry:attributes_map(), reference(), number()}.
+-type stream_id() :: {opentelemetry:instrumentation_scope(), otel_instrument:name(), reference() | undefined}.
+
+-type key() :: {stream_id(), opentelemetry:attributes_map(), reference(), number()}.
 
 -type options() :: map().
 
 -export_type([t/0,
+              stream_id/0,
               key/0,
               options/0]).
 

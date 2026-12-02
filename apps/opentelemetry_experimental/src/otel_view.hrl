@@ -1,5 +1,6 @@
 -record(view,
-        {name                    :: otel_instrument:name(),
+        {id                      :: reference(),
+         name                    :: otel_instrument:name(),
          instrument_matchspec    :: ets:compiled_match_spec(),
          description             :: unicode:unicode_binary() | undefined,
          attribute_keys          :: [opentelemetry:attribute_key()] | undefined,
@@ -7,7 +8,10 @@
          aggregation_options=#{} :: map()}).
 
 -record(stream,
-        {%% name of the view or instrument if the view has no name
+        {%% keys the stream's rows: streams may share a name, never an id
+         id :: otel_aggregation:stream_id(),
+
+         %% name of the view or instrument if the view has no name
          name :: atom(),
          scope :: opentelemetry:instrumentation_scope(),
          instrument :: otel_instrument:t(),
