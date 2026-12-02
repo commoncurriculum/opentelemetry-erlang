@@ -36,7 +36,8 @@
 -callback export(traces | logs | metrics, ets:tab(), otel_resource:t(), term()) -> ok |
                                                                                    success |
                                                                                    failed_not_retryable |
-                                                                                   failed_retryable.
+                                                                                   failed_retryable |
+                                                                                   error.
 
 %% Kept only for backwards compatibility. Look at `otel_exporter_traces', `otel_exporter_metrics'
 %% and `otel_exporter_logs' instead.failed_retryable.

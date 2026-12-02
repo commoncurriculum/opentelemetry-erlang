@@ -17,7 +17,7 @@
 %% environment, the OS environment or directly through a map of options
 %% passed when setting up the exporter in the batch processor.
 %%
-%% `opentelemetry_exporter' application environment options are:
+%% `opentelemetry_experimental' application environment options are:
 %%
 %% <ul>
 %%   <li>
@@ -45,6 +45,9 @@
 %%     `otlp_compression': Compression type to use, supported values: `gzip'. Defaults to no compression.
 %%   </li>
 %%   <li>
+%%     `otlp_timeout' and `otlp_logs_timeout': Milliseconds each export may take, or `infinity'. Defaults to 10000.
+%%   </li>
+%%   <li>
 %%     `otlp_logs_compression': Compression type to use for exporting logs, supported values: `gzip'. Defaults to no compression.
 %%   </li>
 %% </ul>
@@ -60,6 +63,7 @@
 %%   <li>`OTEL_EXPORTER_OTLP_PROTOCOL': The transport protocol to use, supported values: `grpc' and `http_protobuf'. Defaults to `http_protobuf'.</li>
 %%   <li>`OTEL_EXPORTER_OTLP_LOGS_PROTOCOL': The transport protocol to use for exporting logs, supported values: `grpc' and `http_protobuf'. Defaults to `http_protobuf'.</li>
 %%   <li>`OTEL_EXPORTER_OTLP_COMPRESSION': Compression to use, supported value: gzip. Defaults to no compression.</li>
+%%   <li>`OTEL_EXPORTER_OTLP_TIMEOUT' and `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT': Milliseconds each export may take. Defaults to 10000.</li>
 %%   <li>`OTEL_EXPORTER_OTLP_LOGS_COMPRESSION': Compression to use when exporting logs, supported value: gzip. Defaults to no compression.</li>
 %% </ul>
 %%
@@ -70,6 +74,7 @@
 %%   <li>`headers': List of additional headers to add to export requests.</li>
 %%   <li>`protocol': The transport protocol to use, supported values: `grpc' and `http_protobuf'. Defaults to `http_protobuf'.</li>
 %%   <li>`compression': Compression to use, supported value: `gzip'. Defaults to no compression.</li>
+%%   <li>`timeout': Milliseconds each export may take, or `infinity'. Defaults to 10000.</li>
 %%   <li>`ssl_options': a list of SSL options.  See Erlang's <a href='https://www.erlang.org/doc/man/ssl.html#TLS/DTLS%20OPTION%20DESCRIPTIONS%20-%20CLIENT'>SSL docs</a> for what options are available.</li>
 %% </ul>
 %%
@@ -165,7 +170,8 @@ export({Logs, Config}, Resource, #state{protocol=http_protobuf,
                                                      host := Host,
                                                      path := Path,
                                                      port := Port,
-                                                     ssl_options := SSLOptions} | _]}) ->
+                                                     ssl_options := SSLOptions,
+                                          timeout := Timeout} | _]}) ->
     case uri_string:normalize(#{scheme => Scheme,
                                 host => Host,
                                 port => Port,
@@ -181,28 +187,26 @@ export({Logs, Config}, Resource, #state{protocol=http_protobuf,
                 ProtoMap ->
                     Body = opentelemetry_exporter_logs_service_pb:encode_msg(ProtoMap,
                                                                              export_logs_service_request),
-                    otel_exporter_otlp:export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile)
+                    otel_exporter_otlp:export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile, Timeout)
             end
     end;
 export({Logs, Config}, Resource, #state{protocol=grpc,
                                         grpc_metadata=Metadata,
-                                        channel=Channel}) ->
+                                        channel=Channel,
+                                        endpoints=[#{timeout := Timeout} | _]}) ->
     case otel_otlp_logs:to_proto(Logs, Resource, Config) of
         empty ->
             ok;
         Request ->
             GrpcCtx = ctx:new(),
-            otel_exporter_otlp:export_grpc(GrpcCtx, opentelemetry_logs_service, Metadata, Request, Channel)
+            otel_exporter_otlp:export_grpc(GrpcCtx, opentelemetry_logs_service, Metadata, Request, Channel, Timeout)
     end;
 export(_, _Resource, _State) ->
     {error, unimplemented}.
 
 %% @doc Shutdown the exporter.
-shutdown(#state{channel_pid=undefined}) ->
-    ok;
-shutdown(#state{channel_pid=Pid}) ->
-    _ = grpcbox_channel:stop(Pid),
-    ok.
+shutdown(#state{channel=Channel, channel_pid=ChannelPid, httpc_profile=HttpcProfile}) ->
+    otel_exporter_otlp:shutdown(Channel, ChannelPid, HttpcProfile).
 
 %%
 
@@ -222,6 +226,7 @@ merge_with_environment(Opts) ->
                                               otlp_logs_headers,
                                               otlp_logs_protocol,
                                               otlp_logs_compression,
+                                              otlp_logs_timeout,
                                               ?DEFAULT_LOGS_PATH).
 
 config_mapping() ->
@@ -235,7 +240,7 @@ config_mapping() ->
      {"OTEL_EXPORTER_OTLP_LOGS_HEADERS", otlp_logs_headers, key_value_list},
 
      {"OTEL_EXPORTER_OTLP_PROTOCOL", otlp_protocol, otlp_protocol},
-     {"OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", exporter_otlp_logs_protocol, otlp_protocol},
+     {"OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", otlp_logs_protocol, otlp_protocol},
 
      {"OTEL_EXPORTER_OTLP_COMPRESSION", otlp_compression, existing_atom},
      {"OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", otlp_logs_compression, existing_atom},
@@ -243,8 +248,8 @@ config_mapping() ->
      %% {"OTEL_EXPORTER_OTLP_CERTIFICATE", otlp_certificate, path},
      %% {"OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", otlp_logs_certificate, path},
 
-     %% {"OTEL_EXPORTER_OTLP_TIMEOUT", otlp_timeout, integer},
-     %% {"OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", otlp_logs_timeout, integer}
+     {"OTEL_EXPORTER_OTLP_TIMEOUT", otlp_timeout, integer_infinity},
+     {"OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", otlp_logs_timeout, integer_infinity},
 
      {"OTEL_EXPORTER_SSL_OPTIONS", ssl_options, key_value_list}
     ].

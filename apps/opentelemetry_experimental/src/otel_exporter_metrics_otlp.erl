@@ -45,6 +45,9 @@
 %%     `otlp_compression': Compression type to use, supported values: `gzip'. Defaults to no compression.
 %%   </li>
 %%   <li>
+%%     `otlp_timeout' and `otlp_metrics_timeout': Milliseconds each export may take, or `infinity'. Defaults to 10000.
+%%   </li>
+%%   <li>
 %%     `otlp_metrics_compression': Compression type to use for exporting metrics, supported values: `gzip'. Defaults to no compression.
 %%   </li>
 %% </ul>
@@ -60,6 +63,7 @@
 %%   <li>`OTEL_EXPORTER_OTLP_PROTOCOL': The transport protocol to use, supported values: `grpc' and `http_protobuf'. Defaults to `http_protobuf'.</li>
 %%   <li>`OTEL_EXPORTER_OTLP_METRICS_PROTOCOL': The transport protocol to use for exporting metrics, supported values: `grpc' and `http_protobuf'. Defaults to `http_protobuf'.</li>
 %%   <li>`OTEL_EXPORTER_OTLP_COMPRESSION': Compression to use, supported value: gzip. Defaults to no compression.</li>
+%%   <li>`OTEL_EXPORTER_OTLP_TIMEOUT' and `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT': Milliseconds each export may take. Defaults to 10000.</li>
 %%   <li>`OTEL_EXPORTER_OTLP_METRICS_COMPRESSION': Compression to use when exporting metrics, supported value: gzip. Defaults to no compression.</li>
 %% </ul>
 %%
@@ -70,6 +74,7 @@
 %%   <li>`headers': List of additional headers to add to export requests.</li>
 %%   <li>`protocol': The transport protocol to use, supported values: `grpc' and `http_protobuf'. Defaults to `http_protobuf'.</li>
 %%   <li>`compression': Compression to use, supported value: `gzip'. Defaults to no compression.</li>
+%%   <li>`timeout': Milliseconds each export may take, or `infinity'. Defaults to 10000.</li>
 %%   <li>`ssl_options': a list of SSL options.  See Erlang's <a href='https://www.erlang.org/doc/man/ssl.html#TLS/DTLS%20OPTION%20DESCRIPTIONS%20-%20CLIENT'>SSL docs</a> for what options are available.</li>
 %% </ul>
 %%
@@ -168,7 +173,8 @@ export(Metrics, Resource, #state{protocol=http_protobuf,
                                               host := Host,
                                               path := Path,
                                               port := Port,
-                                              ssl_options := SSLOptions} | _]}) ->
+                                              ssl_options := SSLOptions,
+                                          timeout := Timeout} | _]}) ->
     case uri_string:normalize(#{scheme => Scheme,
                                 host => Host,
                                 port => Port,
@@ -184,28 +190,26 @@ export(Metrics, Resource, #state{protocol=http_protobuf,
                 ProtoMap ->
                     Body = opentelemetry_exporter_metrics_service_pb:encode_msg(ProtoMap,
                                                                                 export_metrics_service_request),
-                    otel_exporter_otlp:export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile)
+                    otel_exporter_otlp:export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile, Timeout)
             end
     end;
 export(Metrics, Resource, #state{protocol=grpc,
                                  grpc_metadata=Metadata,
-                                 channel=Channel}) ->
+                                 channel=Channel,
+                                 endpoints=[#{timeout := Timeout} | _]}) ->
     case otel_otlp_metrics:to_proto(Metrics, Resource) of
         empty ->
             ok;
         Request ->
             GrpcCtx = ctx:new(),
-            otel_exporter_otlp:export_grpc(GrpcCtx, opentelemetry_metrics_service, Metadata, Request, Channel)
+            otel_exporter_otlp:export_grpc(GrpcCtx, opentelemetry_metrics_service, Metadata, Request, Channel, Timeout)
     end;
 export(_Metrics, _Resource, _State) ->
     {error, unimplemented}.
 
 %% @doc Shutdown the exporter.
-shutdown(#state{channel_pid=undefined}) ->
-    ok;
-shutdown(#state{channel_pid=Pid}) ->
-    _ = grpcbox_channel:stop(Pid),
-    ok.
+shutdown(#state{channel=Channel, channel_pid=ChannelPid, httpc_profile=HttpcProfile}) ->
+    otel_exporter_otlp:shutdown(Channel, ChannelPid, HttpcProfile).
 
 %%
 
@@ -225,6 +229,7 @@ merge_with_environment(Opts) ->
                                               otlp_metrics_headers,
                                               otlp_metrics_protocol,
                                               otlp_metrics_compression,
+                                              otlp_metrics_timeout,
                                               ?DEFAULT_METRICS_PATH).
 
 config_mapping() ->
@@ -238,7 +243,7 @@ config_mapping() ->
      {"OTEL_EXPORTER_OTLP_METRICS_HEADERS", otlp_metrics_headers, key_value_list},
 
      {"OTEL_EXPORTER_OTLP_PROTOCOL", otlp_protocol, otlp_protocol},
-     {"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", exporter_otlp_metrics_protocol, otlp_protocol},
+     {"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", otlp_metrics_protocol, otlp_protocol},
 
      {"OTEL_EXPORTER_OTLP_COMPRESSION", otlp_compression, existing_atom},
      {"OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", otlp_metrics_compression, existing_atom},
@@ -246,8 +251,8 @@ config_mapping() ->
      %% {"OTEL_EXPORTER_OTLP_CERTIFICATE", otlp_certificate, path},
      %% {"OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", otlp_metrics_certificate, path},
 
-     %% {"OTEL_EXPORTER_OTLP_TIMEOUT", otlp_timeout, integer},
-     %% {"OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", otlp_metrics_timeout, integer}
+     {"OTEL_EXPORTER_OTLP_TIMEOUT", otlp_timeout, integer_infinity},
+     {"OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", otlp_metrics_timeout, integer_infinity},
 
      {"OTEL_EXPORTER_SSL_OPTIONS", ssl_options, key_value_list}
     ].
