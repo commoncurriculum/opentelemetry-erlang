@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `otel_meter_server:add_view` called after an instrument exists gives it the streams a view configured at start would: once a view matches, the default stream stops taking measurements, is exported once more with what it had not exported yet, and is then removed with its rows; an unrelated view no longer adds a stream
 - Restarting the metric reader supervisor keeps each reader's id, so its streams and unexported measurements carry over instead of being aggregated forever for a reader that no longer exists
 - A collection reads only each stream's own rows, so its time grows with the number of rows instead of with streams times rows; at 2,000 streams of 8 series it fell from 11 to 21 s, past `force_flush`'s call timeout, to under 0.3 s
+- Collecting a datapoint's exemplars reads only that series' exemplars instead of the whole exemplars table
 - A metric reader that registers after `otel_meter:register_callback/4` now runs that callback; before, it exported the callback's instruments with no datapoints
 - Measurements recorded, and `force_flush` called, as soon as the application has started reach every configured metric reader; before, a reader registered after the start returned, and until it did its measurements were dropped and `force_flush` skipped it
 

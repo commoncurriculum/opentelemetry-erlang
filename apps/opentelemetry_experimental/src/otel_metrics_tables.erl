@@ -72,10 +72,11 @@ metrics_tab(Name) ->
                                                                {write_concurrency, true}]).
 
 exemplars_tab(Name) ->
-    ets:new(list_to_atom(lists:concat([exemplars, "_", Name])), [set,
+    ets:new(list_to_atom(lists:concat([exemplars, "_", Name])), [ordered_set,
                                                                  named_table,
                                                                  {keypos, 1},
-                                                                 public]).
+                                                                 public,
+                                                                 {write_concurrency, true}]).
 
 -spec insert_instrument(ets:table(), #meter{}, otel_instrument:name(), otel_instrument:t())
                        -> boolean().

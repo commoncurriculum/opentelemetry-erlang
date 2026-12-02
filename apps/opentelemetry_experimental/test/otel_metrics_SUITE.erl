@@ -142,7 +142,8 @@ all() ->
      raising_gauge_callback_keeps_a_healthy_callbacks_series,
      raising_histogram_callback_keeps_a_healthy_callbacks_series,
      raising_callback_leaves_no_exemplars, restarting_the_reader_supervisor_keeps_each_readers_rows,
-     collect_grows_linearly_with_streams, a_stream_retired_during_a_collection_is_exported_once_more
+     collect_grows_linearly_with_streams, a_stream_retired_during_a_collection_is_exported_once_more,
+     exemplar_collect_grows_linearly_with_streams
     ].
 
 init_per_suite(Config) ->
@@ -281,6 +282,11 @@ init_per_testcase(Cumulative, Config) when Cumulative =:= a_view_added_later_kee
 init_per_testcase(Exemplars, Config) when Exemplars =:= a_retired_stream_leaves_no_exemplars;
                                           Exemplars =:= raising_callback_leaves_no_exemplars ->
     init_per_testcase(observable_exemplars, Config);
+init_per_testcase(exemplar_collect_grows_linearly_with_streams, Config) ->
+    application:load(opentelemetry_experimental),
+    ok = application:set_env(opentelemetry_experimental, exemplars_enabled, true),
+    ok = application:set_env(opentelemetry_experimental, exemplar_filter, always_on),
+    init_per_testcase(cumulative_counter, Config);
 init_per_testcase(a_stream_retired_during_a_collection_is_exported_once_more, Config) ->
     application:load(opentelemetry_experimental),
     ok = application:set_env(opentelemetry_experimental, readers,
@@ -2043,6 +2049,19 @@ collect_grows_linearly_with_streams(_Config) ->
     ?assert(Large < 8 * Small, {Small, Large}),
     ok.
 
+%% As above, with an exemplar on every series: collecting a datapoint's
+%% exemplars reads only that series' exemplars, not every series'.
+exemplar_collect_grows_linearly_with_streams(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    [ReaderPid] = [Pid || {_, Pid, _, _} <- supervisor:which_children(reader_sup()), is_pid(Pid)],
+    add_counters(Meter, 1, 250),
+    Small = collect_reductions(ReaderPid, 250),
+    add_counters(Meter, 251, 1000),
+    record_counters(Meter, 1, 250),
+    Large = collect_reductions(ReaderPid, 1000),
+    ?assert(Large < 8 * Small, {Small, Large}),
+    ok.
+
 %% Each counter's default stream is retired by its own collect, so the walk
 %% that collects it may come across it again as retiring. Whether it does
 %% depends on where the retiring entry hashes, which is why there are many.
@@ -2071,12 +2090,16 @@ received_metric_names() ->
     end.
 
 add_counters(Meter, From, To) ->
-    [begin
-         Name = list_to_atom("counter_" ++ integer_to_list(N)),
-         _ = otel_counter:create(Meter, Name, #{}),
-         [ok = otel_counter:add(otel_ctx:new(), Meter, Name, 1, #{attribute => A}) || A <- lists:seq(1, 8)]
-     end || N <- lists:seq(From, To)],
+    [_ = otel_counter:create(Meter, counter_name(N), #{}) || N <- lists:seq(From, To)],
+    record_counters(Meter, From, To).
+
+record_counters(Meter, From, To) ->
+    [ok = otel_counter:add(otel_ctx:new(), Meter, counter_name(N), 1, #{attribute => A})
+     || N <- lists:seq(From, To), A <- lists:seq(1, 8)],
     ok.
+
+counter_name(N) ->
+    list_to_atom("counter_" ++ integer_to_list(N)).
 
 collect_reductions(ReaderPid, Streams) ->
     {reductions, Before} = erlang:process_info(ReaderPid, reductions),
