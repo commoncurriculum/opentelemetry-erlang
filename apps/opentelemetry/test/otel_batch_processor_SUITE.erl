@@ -12,6 +12,7 @@ all() ->
     [exporting_timeout_test,
      check_table_size_test,
      no_exporter_stays_disabled_test,
+     clearing_keeps_the_table_test,
      exporting_runner_timeout_test].
 
 %% verifies that after the runner has to be killed for taking too long
@@ -72,6 +73,37 @@ no_exporter_stays_disabled_test(_Config) ->
                                              check_table_size_ms => CheckTableSizeMs}),
     timer:sleep(CheckTableSizeMs * 10),
     dropped = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}).
+
+clearing_keeps_the_table_test(_Config) ->
+    {ok, _Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                           #{name => test_processor_clearing,
+                                             resource => otel_resource:create([]),
+                                             exporter => ?MODULE,
+                                             scheduled_delay_ms => timer:minutes(10)}),
+    Self = self(),
+    Reader = spawn_link(fun() -> read_table_until_stopped(Self, RegName, 0) end),
+    lists:foreach(fun(_) ->
+                          ok = otel_batch_processor:set_exporter(test_processor_clearing, none, []),
+                          ok = otel_batch_processor:set_exporter(test_processor_clearing, ?MODULE, [])
+                  end, lists:seq(1, 500)),
+    Reader ! stop,
+    receive
+        {reader_failures, Failures} ->
+            ?assertEqual(0, Failures)
+    end.
+
+read_table_until_stopped(Parent, RegName, Failures) ->
+    receive
+        stop ->
+            Parent ! {reader_failures, Failures}
+    after 0 ->
+            Failures1 = try otel_batch_processor:current_tab_to_list(RegName) of
+                            _ -> Failures
+                        catch
+                            error:badarg -> Failures + 1
+                        end,
+            read_table_until_stopped(Parent, RegName, Failures1)
+    end.
 
 exporting_runner_timeout_test(_Config) ->
     process_flag(trap_exit, true),

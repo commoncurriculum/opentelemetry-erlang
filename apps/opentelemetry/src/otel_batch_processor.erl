@@ -341,15 +341,14 @@ init_exporter(RegName, ExporterConfig) ->
             Exporter;
         _ ->
             %% exporter is undefined/none
-            %% disable the insertion of new spans and delete the current table
+            %% disable the insertion of new spans and empty the current table
             clear_table_and_disable(RegName),
             undefined
     end.
 
 clear_table_and_disable(RegName) ->
     disable(RegName),
-    ets:delete(?CURRENT_TABLE(RegName)),
-    new_export_table(?CURRENT_TABLE(RegName)).
+    ets:delete_all_objects(?CURRENT_TABLE(RegName)).
 
 enable(RegName)->
     persistent_term:put(?ENABLED_KEY(RegName), true).
