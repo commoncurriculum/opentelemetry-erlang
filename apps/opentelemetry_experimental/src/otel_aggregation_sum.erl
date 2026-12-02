@@ -21,7 +21,9 @@
 
 -export([init/2,
          aggregate/7,
-         collect/4]).
+         collect/4,
+         snapshot_previous/4,
+         restore_previous/3]).
 
 -include("otel_metrics.hrl").
 -include_lib("opentelemetry_api_experimental/include/otel_metrics.hrl").
@@ -39,6 +41,7 @@
 -dialyzer({nowarn_function, collect/4}).
 -dialyzer({nowarn_function, maybe_delete_old_generation/4}).
 -dialyzer({nowarn_function, datapoint/7}).
+-dialyzer({nowarn_function, generation_rows/4}).
 
 init(#stream{name=Name,
              reader=ReaderId,
@@ -231,6 +234,35 @@ maybe_delete_old_generation(Tab, Name, ReaderId, Generation) ->
                [{'<', '$1', {const, Generation}}],
                [true]}],
     ets:select_delete(Tab, Select).
+
+%% For delta streams whose callback raised: Generation's rows lack that
+%% callback's part, so they are dropped and not exported, and the rows of
+%% Generation-1, which collecting Generation deletes, are returned so
+%% restore_previous/3 can put them in Generation for the next delta to subtract.
+-spec snapshot_previous(ets:table(), ets:table(), [#stream{}], integer()) -> [t()].
+snapshot_previous(Tab, ExemplarsTab, Streams, Generation) ->
+    lists:append([begin
+                      lists:foreach(fun(#sum_aggregation{key=Key}) ->
+                                            _ = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, Key),
+                                            ets:delete(Tab, Key)
+                                    end, generation_rows(Tab, Name, ReaderId, Generation)),
+                      generation_rows(Tab, Name, ReaderId, Generation - 1)
+                  end || #stream{name=Name,
+                                 reader=ReaderId,
+                                 forget=true,
+                                 temporality=?TEMPORALITY_DELTA,
+                                 exemplar_reservoir=ExemplarReservoir} <- Streams]).
+
+%% after collecting, so checkpointing Generation can't reset the restored rows
+-spec restore_previous(ets:table(), [t()], integer()) -> ok.
+restore_previous(Tab, Rows, Generation) ->
+    lists:foreach(fun(Row=#sum_aggregation{key={Name, Attributes, ReaderId, _}}) ->
+                          ets:insert(Tab, Row#sum_aggregation{key={Name, Attributes, ReaderId, Generation}})
+                  end, Rows).
+
+generation_rows(Tab, Name, ReaderId, Generation) ->
+    %% eqwalizer:ignore matchspecs mess with the typing
+    ets:select(Tab, [{#sum_aggregation{key={Name, '_', ReaderId, Generation}, _='_'}, [], ['$_']}]).
 
 %% nothing special to do if the instrument temporality and view temporality are the same
 datapoint(_Tab, ExemplarReservoir, ExemplarsTab, CollectionStartTime, Temporality, Temporality, #sum_aggregation{key=Key={_, Attributes, _, _},

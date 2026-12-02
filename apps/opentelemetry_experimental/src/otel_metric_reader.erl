@@ -244,11 +244,18 @@ collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId) ->
     Key = ets:first(StreamsTab),
 
     Generation = inc_checkpoint_generation(ReaderId),
-    otel_metrics_tables:carry_forward(StreamsTab, MetricsTab, ReaderId, Raised, Generation,
-                                      fun() ->
-                                              collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab,
-                                                       Generation, ReaderId, [], Key)
-                                      end).
+    Previous = otel_aggregation_sum:snapshot_previous(MetricsTab, ExemplarsTab,
+                                                      sum_streams(StreamsTab, ReaderId, Raised), Generation),
+    Metrics = collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Generation, ReaderId, [], Key),
+    otel_aggregation_sum:restore_previous(MetricsTab, Previous, Generation),
+    Metrics.
+
+sum_streams(StreamsTab, ReaderId, Instruments) ->
+    lists:usort([Stream || #instrument{meter={_, Meter}, name=Name} <- Instruments,
+                           Stream=#stream{reader=Id,
+                                          aggregation_module=otel_aggregation_sum}
+                               <- otel_metrics_tables:match_streams(StreamsTab, Meter, Name),
+                           Id =:= ReaderId]).
 
 run_callbacks(ReaderId, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab) ->
     try ets:lookup_element(CallbacksTab, ReaderId, 2) of

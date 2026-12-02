@@ -33,32 +33,12 @@
 run_callbacks(Callbacks, ReaderId, StreamTab, MetricsTab, ExemplarsTab) ->
     lists:foldl(fun({Callback, CallbackArgs, Instruments}, Raised) ->
                         case observe(Callback, CallbackArgs, Instruments) of
-                            {ok, Results, Ctx} when is_list(Instruments) ->
-                                handle_instruments_observations(Ctx,
-                                                                Results,
-                                                                Instruments,
-                                                                StreamTab,
-                                                                MetricsTab,
-                                                                ExemplarsTab,
-                                                                ReaderId),
-                                Raised;
                             {ok, Results, Ctx} ->
-                                %% when not a list of instruments it isn't expecting named observation
-                                %% results so we use handle_instrument instead of handle_instruments
-                                %% but we can't type that correctly so have to use a `fixme'
-                                handle_instrument_observations(Ctx,
-                                                               %% eqwalizer:fixme can maybe do better typing
-                                                               Results,
-                                                               Instruments,
-                                                               StreamTab,
-                                                               MetricsTab,
-                                                               ExemplarsTab,
-                                                               ReaderId),
+                                handle_callback_observations(Ctx, Results, Instruments,
+                                                             StreamTab, MetricsTab, ExemplarsTab, ReaderId),
                                 Raised;
-                            error when is_list(Instruments) ->
-                                Instruments ++ Raised;
                             error ->
-                                [Instruments | Raised]
+                                instruments(Instruments) ++ Raised
                         end
                 end, [], Callbacks).
 
@@ -69,14 +49,25 @@ observe(Callback, CallbackArgs, Instruments) ->
     catch
         Class:Reason:Stacktrace ->
             ?LOG_WARNING("Metric callback for ~p raised ~p:~p, skipping its observations~n~p",
-                         [instrument_names(Instruments), Class, Reason, Stacktrace]),
+                         [[Name || #instrument{name=Name} <- instruments(Instruments)],
+                          Class, Reason, Stacktrace]),
             error
     end.
 
-instrument_names(Instruments) when is_list(Instruments) ->
-    [Name || #instrument{name=Name} <- Instruments];
-instrument_names(#instrument{name=Name}) ->
-    [Name].
+instruments(Instruments) when is_list(Instruments) ->
+    Instruments;
+instruments(Instrument) ->
+    [Instrument].
+
+handle_callback_observations(Ctx, Results, Instruments, StreamTab, MetricsTab, ExemplarsTab, ReaderId)
+  when is_list(Instruments) ->
+    handle_instruments_observations(Ctx, Results, Instruments, StreamTab, MetricsTab, ExemplarsTab, ReaderId);
+handle_callback_observations(Ctx, Results, Instrument, StreamTab, MetricsTab, ExemplarsTab, ReaderId) ->
+    %% when not a list of instruments it isn't expecting named observation
+    %% results so we use handle_instrument instead of handle_instruments
+    %% but we can't type that correctly so have to use a `fixme'
+    %% eqwalizer:fixme can maybe do better typing
+    handle_instrument_observations(Ctx, Results, Instrument, StreamTab, MetricsTab, ExemplarsTab, ReaderId).
 
 %% lookup Streams for Instrument and aggregate each observation
 -spec handle_instrument_observations(otel_ctx:t(), [otel_instrument:observation()], otel_instrument:t(),

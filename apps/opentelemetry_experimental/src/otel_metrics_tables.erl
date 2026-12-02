@@ -31,14 +31,10 @@
          foreach_instrument/2,
          lookup_instrument/3,
          lookup_explicit_histogram_bucket_counts/5,
-         lookup_sum_checkpoint/5,
-         carry_forward/6]).
+         lookup_sum_checkpoint/5]).
 
--include_lib("opentelemetry_api_experimental/include/otel_metrics.hrl").
 -include("otel_metrics.hrl").
 -include("otel_view.hrl").
-
--dialyzer({nowarn_function, previous_sums/4}).
 
 instruments_tab(Name) ->
     ets:new(list_to_atom(lists:concat([instruments, "_", Name])), [set,
@@ -113,36 +109,6 @@ lookup_explicit_histogram_bucket_counts(Table, Name, Attributes, ReaderId, Gener
 lookup_sum_checkpoint(Tab, Name, Attributes, ReaderId, Generation) ->
     ets_lookup_element(Tab, {Name, Attributes, ReaderId, Generation},
                        #sum_aggregation.checkpoint, 0).
-
-%% Collecting generation G deletes G-1, which the next cumulative-to-delta
-%% conversion subtracts. For streams of Instruments whose callback raised, G-1
-%% rows are read before Collect and copied into G after it, so checkpointing
-%% can't reset the copies. A row already in G was observed by another callback
-%% this collection and is kept.
--spec carry_forward(ets:table(), ets:table(), reference(), [otel_instrument:t()], integer(), fun(() -> T)) -> T.
-carry_forward(_StreamsTab, _MetricsTab, _ReaderId, [], _Generation, Collect) ->
-    Collect();
-carry_forward(StreamsTab, MetricsTab, ReaderId, Instruments, Generation, Collect) ->
-    Previous = lists:append([previous_sums(MetricsTab, Name, ReaderId, Generation - 1)
-                             || Name <- delta_sum_streams(StreamsTab, ReaderId, Instruments)]),
-    Result = Collect(),
-    lists:foreach(fun(Row) -> ets:insert_new(MetricsTab, with_generation(Row, Generation)) end, Previous),
-    Result.
-
-delta_sum_streams(StreamsTab, ReaderId, Instruments) ->
-    lists:usort([Name || #instrument{meter={_, Meter}, name=InstrumentName} <- Instruments,
-                         #stream{name=Name,
-                                 reader=Id,
-                                 forget=true,
-                                 aggregation_module=otel_aggregation_sum,
-                                 temporality=?TEMPORALITY_DELTA} <- match_streams(StreamsTab, Meter, InstrumentName),
-                         Id =:= ReaderId]).
-
-previous_sums(MetricsTab, Name, ReaderId, Generation) ->
-    ets:select(MetricsTab, [{#sum_aggregation{key={Name, '_', ReaderId, Generation}, _='_'}, [], ['$_']}]).
-
-with_generation(Row=#sum_aggregation{key={Name, Attributes, ReaderId, _}}, Generation) ->
-    Row#sum_aggregation{key={Name, Attributes, ReaderId, Generation}}.
 
 -if(?OTP_RELEASE >= 26).
 ets_lookup_element(Tab, Key, Pos, Default) ->

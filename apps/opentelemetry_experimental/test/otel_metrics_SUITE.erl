@@ -122,6 +122,7 @@ all() ->
      bad_observable_return, raising_observable_callback, raising_delta_observable_callback,
      raising_callback_does_not_export_a_dropped_series, raising_callback_raises_again,
      raising_multi_instrument_callback, raising_after_reader_restart,
+     raising_callback_merged_by_attribute_keys,
      default_resource, histogram_aggregation_options, advisory_params,
      sync_delta_histogram, async_cumulative_page_faults, async_delta_page_faults,
      async_attribute_removal, sync_cumulative_histogram, simple_fixed_exemplars,
@@ -254,6 +255,8 @@ init_per_testcase(raising_callback_does_not_export_a_dropped_series, Config) ->
 init_per_testcase(raising_callback_raises_again, Config) ->
     init_per_testcase(delta_observable_counter, Config);
 init_per_testcase(raising_multi_instrument_callback, Config) ->
+    init_per_testcase(delta_observable_counter, Config);
+init_per_testcase(raising_callback_merged_by_attribute_keys, Config) ->
     init_per_testcase(delta_observable_counter, Config);
 init_per_testcase(raising_after_reader_restart, Config) ->
     init_per_testcase(delta_observable_counter, Config);
@@ -1462,9 +1465,37 @@ raising_delta_observable_callback(_Config) ->
                                  end, []),
 
     ?assertEqual([[{1, #{b => 1}}, {10, #{a => 1}}],
-                  [{1, #{b => 1}}],
-                  [{1, #{b => 1}}, {5, #{a => 1}}],
+                  [],
+                  [{2, #{b => 1}}, {5, #{a => 1}}],
                   [{1, #{a => 1}}, {1, #{b => 1}}]],
+                 [Sums || [Sums] <- flush_sums([a_observable_counter], 4)]),
+
+    ok.
+
+raising_callback_merged_by_attribute_keys(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
+                                       #{aggregation_module => otel_aggregation_sum,
+                                         attribute_keys => [a]})),
+
+    Calls = atomics:new(1, []),
+    Counter = otel_meter:create_observable_counter(Meter, a_observable_counter,
+                                                   fun(_Args) ->
+                                                           case atomics:add_get(Calls, 1, 1) of
+                                                               1 -> [{10, #{a => 1, src => a}}];
+                                                               2 -> error(callback_crashed);
+                                                               3 -> [{15, #{a => 1, src => a}}];
+                                                               _ -> [{16, #{a => 1, src => a}}]
+                                                           end
+                                                   end,
+                                                   [],
+                                                   #{description => <<"raises once">>, unit => kb}),
+    otel_meter:register_callback(Meter, [Counter],
+                                 fun(_Args) ->
+                                         [{a_observable_counter, [{100, #{a => 1, src => b}}]}]
+                                 end, []),
+
+    ?assertEqual([[{110, #{a => 1}}], [], [{5, #{a => 1}}], [{1, #{a => 1}}]],
                  [Sums || [Sums] <- flush_sums([a_observable_counter], 4)]),
 
     ok.
