@@ -32,7 +32,8 @@
 -callback export(ets:tab(), otel_resource:t(), term()) -> ok |
                                                           success |
                                                           failed_not_retryable |
-                                                          failed_retryable.
+                                                          failed_retryable |
+                                                          error.
 -callback shutdown(term()) -> ok.
 
 init(Opts) ->

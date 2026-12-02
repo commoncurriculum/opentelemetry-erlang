@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Export timeout: the `timeout` option, `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_<SIGNAL>_TIMEOUT` and the `otlp_timeout` app env (default 10 s, `infinity` allowed)
+
+### Fixed
+- Shutdown stops the exporter's httpc profile or gRPC channel; gRPC shutdown used to exit `noproc`
+- Each exporter gets its own httpc profile, and a failed init leaves none behind
+- A gRPC export right after init no longer fails with `no_endpoints`
+
 ## [opentelemetry_exporter/v1.11.0] - 2026-08-15
 
 ### Fixed

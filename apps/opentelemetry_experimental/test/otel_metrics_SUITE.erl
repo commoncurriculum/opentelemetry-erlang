@@ -123,7 +123,8 @@ all() ->
      sync_delta_histogram, async_cumulative_page_faults, async_delta_page_faults,
      async_attribute_removal, sync_cumulative_histogram, simple_fixed_exemplars,
      float_simple_fixed_exemplars, explicit_histogram_exemplars, trace_based_exemplars,
-     observable_exemplars, simple_producer, fail_name_instrument_lookup
+     observable_exemplars, simple_producer, fail_name_instrument_lookup,
+     force_flush_outlasting_the_call_timeout
     ].
 
 init_per_suite(Config) ->
@@ -323,6 +324,14 @@ init_per_testcase(simple_producer, Config) ->
     ok = application:set_env(opentelemetry_experimental, metric_producers, [simple_metric_producer]),
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
+    Config;
+init_per_testcase(force_flush_outlasting_the_call_timeout, Config) ->
+    application:load(opentelemetry_experimental),
+    ok = application:set_env(opentelemetry_experimental, readers,
+                             [#{module => otel_metric_reader,
+                                config => #{exporter => {?MODULE, {blocking, self()}},
+                                            default_temporality_mapping => default_temporality_mapping()}}]),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
     Config;
 init_per_testcase(_, Config) ->
     application:load(opentelemetry_experimental),
@@ -2376,6 +2385,41 @@ fail_name_instrument_lookup(_Config) ->
     ?assertSumReceive(f_counter, <<"macro made counter description">>, kb,
                       [{2.1, #{}}]),
 
+    ok.
+
+%% An export that outlasts gen_server's default call timeout fails the
+%% caller's force_flush, not the meter server.
+force_flush_outlasting_the_call_timeout(_Config) ->
+    Server = whereis(?GLOBAL_METER_PROVIDER_REG_NAME),
+    Meter = opentelemetry_experimental:get_meter(),
+    otel_meter:create_counter(Meter, slow_counter, #{}),
+    ok = otel_counter:add(otel_ctx:new(), Meter, slow_counter, 1, #{}),
+    ?assertExit({timeout, _}, otel_meter_server:force_flush()),
+    receive
+        {export, Exporter} ->
+            ?assertMatch(#instrument{}, otel_meter:create_counter(Meter, counter_added_during_export, #{})),
+            Exporter ! export_result
+    after
+        5000 -> ct:fail(no_export)
+    end,
+    ?assertEqual(ok, otel_meter_server:force_flush()),
+    ?assertEqual(Server, whereis(?GLOBAL_METER_PROVIDER_REG_NAME)).
+
+init({blocking, Pid}) ->
+    {ok, Pid}.
+
+export(_Metrics, _Resource, Pid) ->
+    case put(blocked_once, true) of
+        undefined ->
+            Pid ! {export, self()},
+            receive
+                export_result -> ok
+            end;
+        true ->
+            ok
+    end.
+
+shutdown(_) ->
     ok.
 
 %%

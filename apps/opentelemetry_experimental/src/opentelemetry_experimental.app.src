@@ -1,6 +1,6 @@
 {application, opentelemetry_experimental,
  [{description, "Implementation of unstable OpenTelemetry signals"},
-  {vsn, "0.6.0"},
+  {vsn, "0.7.0"},
   {registered, []},
   {mod, {opentelemetry_experimental_app, []}},
   {applications,
@@ -8,6 +8,7 @@
     stdlib,
     opentelemetry_api,
     opentelemetry_api_experimental,
+    opentelemetry_exporter,
     opentelemetry
    ]},
   {exclude_paths, ["rebar.lock"]},

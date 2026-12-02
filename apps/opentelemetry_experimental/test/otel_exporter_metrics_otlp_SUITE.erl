@@ -170,8 +170,11 @@ configuration(_Config) ->
     try
         ?assertMatch(#{endpoints := [#{host := "localhost", path := "/v1/metrics", port := 4318,
                                        scheme := "http"}]},
-                     otel_exporter_metrics_otlp:merge_with_environment(#{}))
+                     otel_exporter_metrics_otlp:merge_with_environment(#{})),
+        os:putenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "grpc"),
+        ?assertMatch(#{protocol := grpc}, otel_exporter_metrics_otlp:merge_with_environment(#{}))
     after
+        os:unsetenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"),
         os:unsetenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
         os:unsetenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"),
         os:unsetenv("OTEL_EXPORTER_OTLP_HEADERS"),

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- `otel_log_handler` defaults to `otel_exporter_logs_otlp`, which reads the `OTEL_EXPORTER_OTLP_LOGS_*` settings and defaults to `http_protobuf`; the old default, the traces exporter, could not export logs
+- `otel_log_handler` exports every second (`scheduled_delay_ms` was 5 s) and as soon as a batch reaches `max_export_batch_size`
+- Depends on `opentelemetry_exporter`
+
+### Fixed
+- `otel_log_handler` reports dropped records, bounds its queue before the mailbox, never exports its own logs, and accounts for every record on removal, crash or kill
+- Removing an `otel_log_handler` or calling the meter's `force_flush` no longer blocks logger or the meter server
+- `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` and `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` no longer crash the exporter
+
 ## [opentelemetry_experimental/v0.6.0] - 2026-09-15
 
 ### Fixed

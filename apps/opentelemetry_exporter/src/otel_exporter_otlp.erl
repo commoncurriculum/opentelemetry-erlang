@@ -19,12 +19,18 @@
 -module(otel_exporter_otlp).
 
 -export([init/1,
+         shutdown/3,
          export_http/6,
+         export_http/7,
          export_grpc/5,
+         export_grpc/6,
          endpoints/2,
-         merge_with_environment/8]).
+         merge_with_environment/8,
+         merge_with_environment/9]).
 
 -include_lib("kernel/include/logger.hrl").
+
+-define(DEFAULT_TIMEOUT_MS, 10000).
 
 -define(DEFAULT_HTTP_PORT, 4318).
 -define(DEFAULT_HTTP_ENDPOINTS, [#{host => "localhost",
@@ -45,7 +51,8 @@
                           host := unicode:chardata(),
                           path => unicode:chardata(),
                           port => integer(),
-                          ssl_options => list()}.
+                          ssl_options => list(),
+                          timeout => timeout()}.
 
 -type protocol() :: grpc | http_protobuf | http_json.
 -type compression() :: gzip.
@@ -72,7 +79,8 @@
                   compression => compression() | undefined,
                   ssl_options => list(),
                   channel_opts => map(),
-                  httpc_options => [httpc_option()]}.
+                  httpc_options => [httpc_option()],
+                  timeout => timeout()}.
 
 -export_type([opts/0,
               headers/0,
@@ -107,8 +115,10 @@ init(Opts) ->
     Compression = maps:get(compression, Opts, undefined),
     case maps:get(protocol, Opts, http_protobuf) of
         grpc ->
-            Endpoints = endpoints(maps:get(endpoints, Opts), SSLOptions),
-            ChannelOpts = maps:get(channel_opts, Opts, #{}),
+            Endpoints = endpoints_with_timeout(Opts, SSLOptions),
+            %% Without `sync_start' the channel has no subchannels until just after start_link
+            %% returns, and an export in that window fails with `no_endpoints'.
+            ChannelOpts = maps:merge(#{sync_start => true}, maps:get(channel_opts, Opts, #{})),
             UpdatedChannelOpts = case Compression of
                                    undefined -> ChannelOpts;
                                    Encoding -> maps:put(encoding, Encoding, ChannelOpts)
@@ -140,47 +150,74 @@ init(Opts) ->
                                 compression => Compression,
                                 protocol => http_protobuf}}
             end;
-        http_protobuf ->
-            HttpcProfile = start_httpc(Opts),
-            Endpoints = endpoints(maps:get(endpoints, Opts), SSLOptions),
-            {ok, State#{httpc_profile => HttpcProfile,
+        HttpProtocol when HttpProtocol =:= http_protobuf ; HttpProtocol =:= http_json ->
+            %% Endpoint parsing can raise, so it runs before an httpc profile exists to leak.
+            Endpoints = endpoints_with_timeout(Opts, SSLOptions),
+            {ok, State#{httpc_profile => start_httpc(Opts),
                         endpoints => Endpoints,
                         headers => Headers,
                         compression => Compression,
-                        protocol => http_protobuf}};
-        http_json ->
-            HttpcProfile = start_httpc(Opts),
-            Endpoints = endpoints(maps:get(endpoints, Opts), SSLOptions),
-            {ok, State#{httpc_profile => HttpcProfile,
-                        endpoints => Endpoints,
-                        headers => Headers,
-                        compression => Compression,
-                        protocol => http_json}}
+                        protocol => HttpProtocol}}
     end.
 
-%% use a unique httpc profile per exporter
 start_httpc(Opts) ->
-    HttpcProfile = list_to_atom(lists:concat([?MODULE, "_", erlang:pid_to_list(self())])),
+    %% by default use inet6fb4 which will try ipv6 and then fallback to ipv4 if it fails
+    HttpcOptions0 = lists:usort(maps:get(httpc_options, Opts, [])),
+    HttpcOptions = case lists:keymember(ipfamily, 1, HttpcOptions0) of
+                       true -> HttpcOptions0;
+                       false -> lists:sort([{ipfamily, inet6fb4} | HttpcOptions0])
+                   end,
+    {HttpcProfile, Pid} = start_httpc_profile(0),
+    case httpc:set_options(HttpcOptions, Pid) of
+        ok ->
+            HttpcProfile;
+        Error ->
+            _ = inets:stop(httpc, HttpcProfile),
+            erlang:error(Error)
+    end.
 
-    case httpc:info(HttpcProfile) of
-        {error, {not_started, _}} ->
-            %% by default use inet6fb4 which will try ipv6 and then fallback to ipv4 if it fails
-            HttpcOptions0 = lists:usort(maps:get(httpc_options, Opts, [])),
-            HttpcOptions = case lists:keymember(ipfamily, 1, HttpcOptions0) of
-                               true -> HttpcOptions0;
-                               false -> lists:sort([{ipfamily, inet6fb4} | HttpcOptions0])
-                           end,
-            %% can't use `stand_alone' because then `httpc:info(Profile)' would fail
-            {ok, Pid} = inets:start(httpc, [{profile, HttpcProfile}]),
-            ok = httpc:set_options(HttpcOptions, Pid);
-        _ ->
-            %% profile already started
+%% Each exporter gets its own httpc profile, so shutting one down never stops another's. Profiles are
+%% named by owning process and the lowest free slot, so restarting exporters reuses the same atoms.
+start_httpc_profile(Slot) ->
+    HttpcProfile = list_to_atom(lists:concat([?MODULE, "_", erlang:pid_to_list(self()), "_", Slot])),
+    case inets:start(httpc, [{profile, HttpcProfile}]) of
+        {ok, Pid} -> {HttpcProfile, Pid};
+        {error, {already_started, _}} -> start_httpc_profile(Slot + 1)
+    end.
+
+%% @doc Stop the gRPC channel or httpc profile that `init/1' started.
+-spec shutdown(term(), pid() | undefined, atom() | undefined) -> ok.
+shutdown(_Channel, undefined, undefined) ->
+    ok;
+shutdown(_Channel, undefined, HttpcProfile) ->
+    _ = inets:stop(httpc, HttpcProfile),
+    ok;
+shutdown(Channel, ChannelPid, _HttpcProfile) ->
+    %% grpcbox stops a channel by name, and its `{shutdown, force_delete}' exit would take a linked
+    %% owner that does not trap exits down with it.
+    unlink(ChannelPid),
+    try
+        grpcbox_channel:stop(Channel)
+    catch
+        exit:noproc ->
             ok
     end,
-    HttpcProfile.
+    ok.
+
+%% The arities without a timeout are what opentelemetry_experimental 0.6.0 calls.
+export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->
+    export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile, ?DEFAULT_TIMEOUT_MS).
+
+export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel) ->
+    export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel, ?DEFAULT_TIMEOUT_MS).
+
+merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, SignalHeadersConfigKey,
+                       SignalProtocolConfigKey, SignalCompressionConfigKey, DefaultPath) ->
+    merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, SignalHeadersConfigKey,
+                           SignalProtocolConfigKey, SignalCompressionConfigKey, otlp_timeout, DefaultPath).
 
 %% @doc Export OTLP protocol telemery data to the configured endpoints.
-export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->
+export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile, Timeout) ->
     {NewHeaders, NewBody} =
         case Compression of
             gzip -> {[{"content-encoding", "gzip"} | Headers], zlib:gzip(Body)};
@@ -188,7 +225,7 @@ export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->
         end,
 
     case httpc:request(post, {Address, NewHeaders, "application/x-protobuf", NewBody},
-                       [{ssl, SSLOptions}], [], HttpcProfile) of
+                       [{ssl, SSLOptions}, {timeout, Timeout}], [], HttpcProfile) of
         {ok, {{_, Code, _}, _, _}} when Code >= 200 andalso Code =< 202 ->
             ok;
         {ok, {{_, Code, _}, _, Message}} ->
@@ -200,8 +237,8 @@ export_http(Address, Headers, Body, Compression, SSLOptions, HttpcProfile) ->
             error
     end.
 
-export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel) ->
-    GrpcCtx1 = grpcbox_metadata:append_to_outgoing_ctx(GrpcCtx, Metadata),
+export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel, Timeout) ->
+    GrpcCtx1 = grpcbox_metadata:append_to_outgoing_ctx(with_deadline(GrpcCtx, Timeout), Metadata),
     case GrpcServiceModule:export(GrpcCtx1, Request, #{channel => Channel}) of
         {ok, _Response, _ResponseMetadata} ->
             ok;
@@ -215,6 +252,11 @@ export_grpc(GrpcCtx, GrpcServiceModule, Metadata, Request, Channel) ->
             ?LOG_INFO("OTLP grpc export failed with error: ~p", [Reason]),
             error
     end.
+
+with_deadline(_GrpcCtx, infinity) ->
+    ctx:with_deadline(infinity);
+with_deadline(GrpcCtx, Timeout) ->
+    ctx:with_deadline_after(GrpcCtx, Timeout, millisecond).
 
 grpcbox_endpoints(Endpoints) ->
     [{scheme(Scheme), Host, Port, maps:get(ssl_options, Endpoint, [])} ||
@@ -241,6 +283,11 @@ add_user_agent(Headers) ->
 user_agent() ->
     {ok, ExporterVsn} = application:get_key(opentelemetry_exporter, vsn),
     lists:flatten(io_lib:format("OTel-OTLP-Exporter-erlang/~s", [ExporterVsn])).
+
+-spec endpoints_with_timeout(opts(), list() | undefined) -> [endpoint_map()].
+endpoints_with_timeout(Opts, SSLOptions) ->
+    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT_MS),
+    [Endpoint#{timeout => Timeout} || Endpoint <- endpoints(maps:get(endpoints, Opts), SSLOptions)].
 
 -spec endpoints(endpoint() | [endpoint()], list() | undefined) -> [endpoint_map()].
 endpoints(List, DefaultSSLOpts) when is_list(List) ->
@@ -368,7 +415,7 @@ to_existing_atom(Scheme) when is_binary(Scheme) ->
 to_existing_atom(_) ->
     erlang:error(bad_exporter_scheme).
 
-merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, SignalHeadersConfigKey, SignalProtocolConfigKey, SignalCompressionConfigKey, DefaultPath) ->
+merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, SignalHeadersConfigKey, SignalProtocolConfigKey, SignalCompressionConfigKey, SignalTimeoutConfigKey, DefaultPath) ->
     Config = #{otlp_endpoint => undefined,
                SignalEndpointConfigKey => undefined,
                otlp_headers => undefined,
@@ -377,6 +424,8 @@ merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, Sig
                SignalProtocolConfigKey => undefined,
                otlp_compression => undefined,
                SignalCompressionConfigKey => undefined,
+               otlp_timeout => undefined,
+               SignalTimeoutConfigKey => undefined,
                ssl_options => undefined},
 
     AppOpts = otel_configuration:merge_list_with_environment(ConfigMapping, AppEnv, Config),
@@ -410,7 +459,10 @@ merge_with_environment(ConfigMapping, AppEnv, Opts, SignalEndpointConfigKey, Sig
             Opts7 = update_opts(otlp_compression, compression, undefined, AppOpts, Opts6),
             Opts8 = update_opts(SignalCompressionConfigKey, compression, undefined, AppOpts, Opts7),
 
-            update_opts(ssl_options, ssl_options, undefined, AppOpts, Opts8)
+            Opts9 = update_opts(otlp_timeout, timeout, ?DEFAULT_TIMEOUT_MS, AppOpts, Opts8),
+            Opts10 = update_opts(SignalTimeoutConfigKey, timeout, ?DEFAULT_TIMEOUT_MS, AppOpts, Opts9),
+
+            update_opts(ssl_options, ssl_options, undefined, AppOpts, Opts10)
     end.
 
 default_endpoints_for_protocol(Opts) ->
