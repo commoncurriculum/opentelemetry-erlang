@@ -57,8 +57,7 @@
          config :: #{},
          resource :: otel_resource:t() | undefined,
          generation_ref :: atomics:atomics_ref(),
-         producers :: [otel_metric_producer:t()],
-         callback_series = #{} :: otel_observables:callback_series()
+         producers :: [otel_metric_producer:t()]
         }).
 
 %% -spec start_link(atom(), map()) -> {ok, pid()} | ignore | {error, term()}.
@@ -179,15 +178,13 @@ collect_(State=#state{id=ReaderId,
                       metrics_tab=MetricsTab,
                       exemplars_tab=ExemplarsTab,
                       resource=Resource,
-                      producers=Producers,
-                      callback_series=CallbackSeries0
+                      producers=Producers
                      }) ->
-    {Metrics, CallbackSeries} = run_collection(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId,
-                                               CallbackSeries0, Producers),
+    Metrics = run_collection(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId, Producers),
 
     otel_exporter_metrics:export(Exporter, Metrics, Resource),
 
-    State#state{callback_series=CallbackSeries};
+    State;
 collect_(State=#state{id=ReaderId,
                       exporter={_ExporterModule, _Config}=Exporter,
                       export_interval_ms=ExporterIntervalMs,
@@ -197,28 +194,25 @@ collect_(State=#state{id=ReaderId,
                       metrics_tab=MetricsTab,
                       exemplars_tab=ExemplarsTab,
                       resource=Resource,
-                      producers=Producers,
-                      callback_series=CallbackSeries0
+                      producers=Producers
                      }) when TRef =/= undefined andalso
                              ExporterIntervalMs =/= undefined  ->
     erlang:cancel_timer(TRef, [{async, true}]),
     NewTRef = erlang:send_after(ExporterIntervalMs, self(), collect),
 
-    {Metrics, CallbackSeries} = run_collection(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId,
-                                               CallbackSeries0, Producers),
+    Metrics = run_collection(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId, Producers),
 
     otel_exporter_metrics:export(Exporter, Metrics, Resource),
 
-    State#state{tref=NewTRef,
-                callback_series=CallbackSeries}.
+    State#state{tref=NewTRef}.
 
-run_collection(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId, CallbackSeries0, Producers) ->
+run_collection(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId, Producers) ->
     %% collect from view aggregations table and then export
-    {Metrics, CallbackSeries} = collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId, CallbackSeries0),
+    Metrics = collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId),
 
     ExternalMetrics = run_producers(Producers),
 
-    {Metrics ++ ExternalMetrics, CallbackSeries}.
+    Metrics ++ ExternalMetrics.
 
 run_producers(Producers) ->
     run_producers(Producers, []).
@@ -231,11 +225,9 @@ run_producers([Producer | Rest], ExternalMetrics) ->
 run_producer(Producer) ->
     otel_metric_producer:produce_batch(Producer).
 
--spec collect_(any(), ets:table(), any(), ets:table(), reference(), otel_observables:callback_series())
-              -> {[any()], otel_observables:callback_series()}.
-collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId, CallbackSeries0) ->
-    {CallbackSeries, RaisedSeries} =
-        run_callbacks(ReaderId, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, CallbackSeries0),
+-spec collect_(any(), ets:table(), any(), ets:table(), reference()) -> [any()].
+collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId) ->
+    Raised = run_callbacks(ReaderId, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab),
 
     %% Need to be able to efficiently get all from VIEW_AGGREGATIONS_TAB that apply to this reader
 
@@ -252,23 +244,19 @@ collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId, CallbackS
     Key = ets:first(StreamsTab),
 
     Generation = inc_checkpoint_generation(ReaderId),
+    otel_metrics_tables:carry_forward(StreamsTab, MetricsTab, ReaderId, Raised, Generation,
+                                      fun() ->
+                                              collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab,
+                                                       Generation, ReaderId, [], Key)
+                                      end).
 
-    %% collecting deletes the previous generation, which the next delta conversion
-    %% subtracts, so the series of callbacks that raised are copied into this one:
-    %% read before collecting deletes them, written after so checkpointing can't reset them
-    Carried = otel_metrics_tables:lookup_series(MetricsTab, ReaderId, Generation - 1, RaisedSeries),
-    Metrics = collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Generation, ReaderId, [], Key),
-    otel_metrics_tables:carry_forward(MetricsTab, Carried, Generation),
-
-    {Metrics, CallbackSeries}.
-
-run_callbacks(ReaderId, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, CallbackSeries) ->
+run_callbacks(ReaderId, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab) ->
     try ets:lookup_element(CallbacksTab, ReaderId, 2) of
         Callbacks ->
-            otel_observables:run_callbacks(Callbacks, ReaderId, StreamsTab, MetricsTab, ExemplarsTab, CallbackSeries)
+            otel_observables:run_callbacks(Callbacks, ReaderId, StreamsTab, MetricsTab, ExemplarsTab)
     catch
         error:badarg ->
-            {#{}, []}
+            []
     end.
 
 collect_(_CallbacksTab, _StreamsTab, _MetricsTab, _ExemplarsTab, _Generation, _ReaderId, MetricsAcc, '$end_of_table') ->

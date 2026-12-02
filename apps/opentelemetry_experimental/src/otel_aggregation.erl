@@ -1,7 +1,6 @@
 -module(otel_aggregation).
 
 -export([maybe_init_aggregate/6,
-         attributes_key/2,
          default_mapping/0,
          default_temporality_mapping/0]).
 
@@ -56,12 +55,6 @@ maybe_init_aggregate(Ctx, MetricsTab, ExemplarsTab, Stream=#stream{aggregation_m
             _ = ets:insert_new(MetricsTab, Metric),
             AggregationModule:aggregate(Ctx, MetricsTab, ExemplarsTab, Stream, Value, term_to_binary(FilteredAttributes), DroppedAttributes)
     end.
-
-%% the attributes part of the metrics table key a measurement is aggregated under
--spec attributes_key(#stream{}, opentelemetry:attributes_map()) -> binary().
-attributes_key(#stream{attribute_keys=AttributeKeys}, Attributes) ->
-    {FilteredAttributes, _DroppedAttributes} = filter_attributes(AttributeKeys, Attributes),
-    term_to_binary(FilteredAttributes).
 
 filter_attributes(undefined, Attributes) ->
     {Attributes, #{}};
