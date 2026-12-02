@@ -26,7 +26,7 @@
 %% <li>`scheduled_delay_ms': how often to trigger running the exporters.</li>
 %% </ul>
 %%
-%% The size limit of the current table where finished spans are stored can
+%% The size limit of the table where finished spans are stored can
 %% be configured with the `max_queue_size' option.
 %% @end
 %%%-----------------------------------------------------------------------
@@ -69,17 +69,9 @@
                exporting_timeout_ms :: integer(),
                check_table_size_ms  :: integer() | infinity,
                scheduled_delay_ms   :: integer(),
-               table_1              :: atom(),
-               table_2              :: atom(),
                reg_name             :: atom()}).
 
--define(CURRENT_TABLES_KEY(Name), {?MODULE, current_table, Name}).
-
-%% create unique table names to support multiple batch processors at once
--define(TABLE_NAME(TN), lists:concat([TN, "_", erlang:pid_to_list(self())])).
--define(TABLE_1, ?REG_NAME(?TABLE_NAME(otel_export_table1))).
--define(TABLE_2, ?REG_NAME(?TABLE_NAME(otel_export_table2))).
--define(CURRENT_TABLE(RegName), persistent_term:get(?CURRENT_TABLES_KEY(RegName))).
+-define(TABLE(RegName), RegName).
 
 -define(DEFAULT_MAX_QUEUE_SIZE, 2048).
 -define(DEFAULT_SCHEDULED_DELAY_MS, timer:seconds(5)).
@@ -91,7 +83,7 @@
 -ifdef(TEST).
 -export([current_tab_to_list/1]).
 current_tab_to_list(RegName) ->
-    ets:tab2list(?CURRENT_TABLE(RegName)).
+    ets:tab2list(?TABLE(RegName)).
 -endif.
 
 %% require a unique name to distinguish multiple batch processors while
@@ -159,12 +151,7 @@ init([Args=#{reg_name := RegName}]) ->
                end,
     %% Resource = otel_tracer_provider:resource(),
 
-    Table1 = ?TABLE_1,
-    Table2 = ?TABLE_2,
-
-    _Tid1 = new_export_table(Table1),
-    _Tid2 = new_export_table(Table2),
-    persistent_term:put(?CURRENT_TABLES_KEY(RegName), Table1),
+    _ = new_export_table(?TABLE(RegName)),
 
     %% only enable export table if there is going to be an exporter
     case maps:get(exporter, Args, none) of
@@ -181,8 +168,6 @@ init([Args=#{reg_name := RegName}]) ->
                      exporting_timeout_ms=ExportingTimeout,
                      check_table_size_ms=CheckTableSize,
                      scheduled_delay_ms=ScheduledDelay,
-                     table_1=Table1,
-                     table_2=Table2,
                      reg_name=RegName}}.
 
 %% @private
@@ -280,7 +265,7 @@ handle_event_(_State, {timeout, check_table_size}, check_table_size, #data{expor
 handle_event_(_State, {timeout, check_table_size}, check_table_size, #data{max_queue_size=MaxQueueSize,
                                                                            check_table_size_ms=CheckInterval,
                                                                            reg_name=RegName}) ->
-    case ets:info(?CURRENT_TABLE(RegName), size) of
+    case ets:info(?TABLE(RegName), size) of
         M when M >= MaxQueueSize ->
             disable(RegName);
         _ ->
@@ -306,18 +291,13 @@ handle_event_(_, _, _, _) ->
     keep_state_and_data.
 
 %% @private
-terminate(_Reason, _State, #data{exporter=Exporter,
-                                 resource=Resource,
-                                 table_1=Table1,
-                                 table_2=Table2,
-                                 reg_name=RegName}) ->
-    CurrentTable = ?CURRENT_TABLE(RegName),
+terminate(_Reason, _State, Data=#data{exporter=Exporter,
+                                      resource=Resource,
+                                      reg_name=RegName}) ->
+    stop_runner(Data),
 
     %% `export' is used to perform a blocking export
-    _ = export(Exporter, Resource, CurrentTable),
-    _ = [export(Exporter, Resource, Table) || Table <- [Table1, Table2],
-                                              Table =/= CurrentTable,
-                                              ets:info(Table, size) > 0],
+    _ = export(Exporter, Resource, take_batch(?TABLE(RegName))),
 
     %% Synchronously shut the exporter down before this gen_statem exits.
     %% Linked transport resources (e.g. grpcbox channels) clean up via
@@ -338,14 +318,14 @@ init_exporter(RegName, ExporterConfig) ->
             Exporter;
         _ ->
             %% exporter is undefined/none
-            %% disable the insertion of new spans and empty the current table
+            %% disable the insertion of new spans and empty the table
             clear_table_and_disable(RegName),
             undefined
     end.
 
 clear_table_and_disable(RegName) ->
     disable(RegName),
-    ets:delete_all_objects(?CURRENT_TABLE(RegName)).
+    ets:delete_all_objects(?TABLE(RegName)).
 
 enable(RegName)->
     persistent_term:put(?ENABLED_KEY(RegName), true).
@@ -360,7 +340,7 @@ do_insert(RegName, Span) ->
     try
         case is_enabled(RegName) of
             true ->
-                ets:insert(?CURRENT_TABLE(RegName), Span);
+                ets:insert(?TABLE(RegName), Span);
             _ ->
                 dropped
         end
@@ -374,11 +354,21 @@ do_insert(RegName, Span) ->
 complete_exporting(Data) ->
     {next_state, idle, Data#data{runner_pid=undefined}}.
 
+stop_runner(#data{runner_pid=undefined}) ->
+    ok;
+stop_runner(Data=#data{runner_pid=RunnerPid,
+                       exporting_timeout_ms=ExportingTimeout}) ->
+    receive
+        {'EXIT', RunnerPid, _} ->
+            ok
+    after ExportingTimeout ->
+            kill_runner(Data)
+    end.
+
 kill_runner(Data=#data{runner_pid=RunnerPid}) when RunnerPid =/= undefined ->
     Mon = erlang:monitor(process, RunnerPid),
     erlang:unlink(RunnerPid),
     erlang:exit(RunnerPid, kill),
-    %% the runner must be gone before its table can become current again
     receive
         {'DOWN', Mon, process, RunnerPid, _} ->
             Data#data{runner_pid=undefined}
@@ -397,48 +387,41 @@ new_export_table(Name) ->
 
 export_spans(#data{exporter=Exporter,
                    resource=Resource,
-                   table_1=Table1,
-                   table_2=Table2,
                    reg_name=RegName}) ->
-    CurrentTable = ?CURRENT_TABLE(RegName),
-    case ets:info(CurrentTable, size) of
+    Table = ?TABLE(RegName),
+    case ets:info(Table, size) of
         0 ->
             %% nothing to do if the table is empty
             ok;
         _ ->
-            NewCurrentTable = case CurrentTable of
-                                  Table1 ->
-                                      Table2;
-                                  Table2 ->
-                                      Table1
-                              end,
-
-            %% an atom is a single word so this does not trigger a global GC
-            persistent_term:put(?CURRENT_TABLES_KEY(RegName), NewCurrentTable),
             %% set the table to accept inserts
             enable(RegName),
 
             Self = self(),
-            RunnerPid = erlang:spawn_link(fun() -> send_spans(Self, Resource, Exporter, CurrentTable) end),
+            RunnerPid = erlang:spawn_link(fun() -> send_spans(Self, Resource, Exporter, Table) end),
             {ok, RunnerPid}
     end.
 
 send_spans(FromPid, Resource, Exporter, Table) ->
-    Batch = ets:new(otel_export_batch, [duplicate_bag, {keypos, #span.instrumentation_scope}]),
-    take_spans(Table, Batch),
-    export(Exporter, Resource, Batch),
+    export(Exporter, Resource, take_batch(Table)),
     completed(FromPid).
 
-%% a writer that read the table name before the swap can still insert;
-%% what lands after the last take stays in the table for the next export
-take_spans(Table, Batch) ->
-    case ets:first(Table) of
-        '$end_of_table' ->
-            ok;
-        InstrumentationScope ->
-            ets:insert(Batch, ets:take(Table, InstrumentationScope)),
-            take_spans(Table, Batch)
-    end.
+%% takes each scope present when the drain starts once, so sustained writes
+%% cannot keep it going; spans inserted meanwhile wait for the next export
+take_batch(Table) ->
+    Batch = ets:new(otel_export_batch, [duplicate_bag, {keypos, #span.instrumentation_scope}]),
+    ets:safe_fixtable(Table, true),
+    InstrumentationScopes = instrumentation_scopes(Table, ets:first(Table), []),
+    ets:safe_fixtable(Table, false),
+    lists:foreach(fun(InstrumentationScope) ->
+                          ets:insert(Batch, ets:take(Table, InstrumentationScope))
+                  end, InstrumentationScopes),
+    Batch.
+
+instrumentation_scopes(_Table, '$end_of_table', Acc) ->
+    Acc;
+instrumentation_scopes(Table, InstrumentationScope, Acc) ->
+    instrumentation_scopes(Table, ets:next(Table, InstrumentationScope), [InstrumentationScope | Acc]).
 
 completed(FromPid) ->
     FromPid ! {completed, self()}.

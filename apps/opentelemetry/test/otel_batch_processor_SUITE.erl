@@ -14,6 +14,9 @@ all() ->
      no_exporter_stays_disabled_test,
      clearing_keeps_the_table_test,
      concurrent_writers_lose_nothing_test,
+     every_scope_is_exported_test,
+     span_written_during_export_is_exported_without_more_traffic_test,
+     terminate_waits_for_the_runner_test,
      exporting_runner_timeout_test].
 
 %% verifies that after the runner has to be killed for taking too long
@@ -108,41 +111,96 @@ read_table_until_stopped(Parent, RegName, Failures) ->
 
 concurrent_writers_lose_nothing_test(_Config) ->
     Exported = counters:new(1, [write_concurrency]),
-    {ok, _Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+    {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
                                            #{name => test_processor_concurrent_writers,
                                              resource => otel_resource:create([]),
                                              exporter => {?MODULE, {count, Exported}},
                                              max_queue_size => infinity,
                                              scheduled_delay_ms => 1}),
     Self = self(),
-    Writers = [spawn_opt(fun() -> Self ! {inserted, self(), insert_spans(RegName, 5000, #{})} end,
-                         [link, {priority, low}])
-               || _ <- lists:seq(1, 64)],
+    Busy = [spawn_link(fun Spin() -> _ = generate_span(), Spin() end) || _ <- lists:seq(1, 16)],
+    Writers = [spawn_opt(fun() ->
+                                 Self ! {inserted, self(), insert_spans(RegName, scope(N rem 8), 5000, #{})}
+                         end, [link, {priority, low}])
+               || N <- lists:seq(1, 64)],
     Results = lists:foldl(fun(Writer, Acc) ->
                                   receive
                                       {inserted, Writer, Counts} ->
                                           maps:merge_with(fun(_, A, B) -> A + B end, Acc, Counts)
                                   end
                           end, #{}, Writers),
-    {Inserted, Failed} = maps:take(true, Results),
-    ?assertEqual({#{}, Inserted}, {Failed, wait_for_count(Exported, Inserted, 100)}).
+    [begin unlink(B), exit(B, kill) end || B <- Busy],
+    true = unlink(Pid),
+    ok = gen_statem:stop(RegName, shutdown, infinity),
+    Inserted = maps:get(true, Results, 0),
+    ?assertEqual(#{failed => #{}, lost => 0},
+                 #{failed => maps:remove(true, Results), lost => Inserted - counters:get(Exported, 1)}).
 
-insert_spans(_RegName, 0, Counts) ->
-    Counts;
-insert_spans(RegName, N, Counts) ->
-    Result = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
-    insert_spans(RegName, N - 1, maps:update_with(Result, fun(C) -> C + 1 end, 1, Counts)).
-
-wait_for_count(Counter, Expected, Tries) ->
-    case counters:get(Counter, 1) of
-        Expected ->
-            Expected;
-        Count when Tries =:= 0 ->
-            Count;
-        _ ->
-            timer:sleep(50),
-            wait_for_count(Counter, Expected, Tries - 1)
+every_scope_is_exported_test(_Config) ->
+    {ok, _Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                           #{name => test_processor_every_scope,
+                                             resource => otel_resource:create([]),
+                                             exporter => {?MODULE, {notify, self()}},
+                                             scheduled_delay_ms => timer:minutes(10)}),
+    _ = insert_spans(RegName, scope(1), 10, #{}),
+    _ = insert_spans(RegName, scope(2), 10, #{}),
+    _ = insert_spans(RegName, scope(3), 10, #{}),
+    otel_batch_processor:force_flush(#{reg_name => RegName}),
+    receive
+        {exported, Count} ->
+            ?assertEqual(30, Count)
     end.
+
+span_written_during_export_is_exported_without_more_traffic_test(_Config) ->
+    {ok, _Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                           #{name => test_processor_quiet,
+                                             resource => otel_resource:create([]),
+                                             exporter => {?MODULE, {gate, self()}},
+                                             scheduled_delay_ms => 1}),
+    true = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
+    receive
+        {exporting, Runner, 1} ->
+            true = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
+            Runner ! continue
+    end,
+    receive
+        {exporting, NextRunner, Count} ->
+            NextRunner ! continue,
+            ?assertEqual(1, Count)
+    end.
+
+terminate_waits_for_the_runner_test(_Config) ->
+    Exported = counters:new(1, [write_concurrency]),
+    ok = logger:add_handler(?FUNCTION_NAME, ?MODULE, #{level => error, config => #{pid => self()}}),
+    {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                           #{name => test_processor_terminate,
+                                             resource => otel_resource:create([]),
+                                             exporter => {?MODULE, {count, Exported}},
+                                             max_queue_size => infinity,
+                                             scheduled_delay_ms => timer:minutes(10)}),
+    lists:foreach(fun(N) -> insert_spans(RegName, scope(N), 500, #{}) end, lists:seq(1, 200)),
+    otel_batch_processor:force_flush(#{reg_name => RegName}),
+    true = unlink(Pid),
+    ok = gen_statem:stop(RegName, shutdown, infinity),
+    ok = logger:remove_handler(?FUNCTION_NAME),
+
+    Logged = receive
+                 {logged, Event} -> Event
+             after 0 ->
+                 none
+             end,
+    ?assertEqual({100000, none}, {counters:get(Exported, 1), Logged}).
+
+insert_spans(_RegName, _Scope, 0, Counts) ->
+    Counts;
+insert_spans(RegName, Scope, N, Counts) ->
+    Result = otel_batch_processor:on_end(generate_span(Scope), #{reg_name => RegName}),
+    insert_spans(RegName, Scope, N - 1, maps:update_with(Result, fun(C) -> C + 1 end, 1, Counts)).
+
+
+scope(N) ->
+
+    #instrumentation_scope{name = integer_to_binary(N)}.
 
 exporting_runner_timeout_test(_Config) ->
     process_flag(trap_exit, true),
@@ -175,9 +233,17 @@ init(Config) ->
     {ok, Config}.
 
 export(Tab, _Resource, {count, Exported}) ->
-    counters:add(Exported, 1, ets:info(Tab, size)),
-    timer:sleep(1),
+    counters:add(Exported, 1, traverse_count(Tab)),
     success;
+export(Tab, _Resource, {notify, Pid}) ->
+    Pid ! {exported, traverse_count(Tab)},
+    success;
+export(Tab, _Resource, {gate, Pid}) ->
+    Pid ! {exporting, self(), traverse_count(Tab)},
+    receive
+        continue ->
+            success
+    end;
 export(_Tab, _Resource, hang) ->
     timer:sleep(timer:minutes(10));
 export(_Tab, _Resource, _) ->
@@ -186,9 +252,25 @@ export(_Tab, _Resource, _) ->
 shutdown(_) ->
     ok.
 
+traverse_count(Tab) ->
+    traverse_count(Tab, ets:first(Tab), 0).
+
+traverse_count(_Tab, '$end_of_table', Count) ->
+    Count;
+traverse_count(Tab, Key, Count) ->
+    traverse_count(Tab, ets:next(Tab, Key), Count + length(ets:lookup(Tab, Key))).
+
+%% logger handler
+
+log(Event, #{config := #{pid := Pid}}) ->
+    Pid ! {logged, Event}.
+
 %% helpers
 
 generate_span() ->
+    generate_span(#instrumentation_scope{name = <<"test">>}).
+
+generate_span(InstrumentationScope) ->
     StartTime = opentelemetry:timestamp(),
     EndTime = opentelemetry:timestamp(),
     #span{trace_id = otel_id_generator:generate_trace_id(),
@@ -203,4 +285,4 @@ generate_span() ->
           events = otel_events:new(128, 128, 128),
           links = otel_links:new([], 128, 128, 128),
           tracestate = otel_tracestate:new([]),
-          instrumentation_scope = #instrumentation_scope{name = <<"test">>}}.
+          instrumentation_scope = InstrumentationScope}.
