@@ -11,13 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `otel_log_handler` defaults to `otel_exporter_logs_otlp`, which reads the `OTEL_EXPORTER_OTLP_LOGS_*` settings and defaults to `http_protobuf`; the old default, the traces exporter, could not export logs
 - `otel_log_handler` exports every second (`scheduled_delay_ms` was 5 s) and as soon as a batch reaches `max_export_batch_size`
 - Depends on `opentelemetry_exporter`
-- The `otel_aggregation` behaviour's `collect/4` is now `collect/5`; the new argument is `complete` or `incomplete`, and an incomplete stream (one whose observable callback raised) returns no datapoints
 
 ### Fixed
 - `otel_log_handler` reports dropped records, bounds its queue before the mailbox, never exports its own logs, and accounts for every record on removal, crash or kill
 - Removing an `otel_log_handler` or calling the meter's `force_flush` no longer blocks logger or the meter server
 - `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` and `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` no longer crash the exporter
-- An observable callback that raises no longer crashes the metric reader; its instruments export no datapoints that collection, on every temporality
+- An observable callback that raises no longer crashes the metric reader; that collection exports none of its instruments' metrics, on every temporality and aggregation, and the next delta is taken from the last exported value
 
 ## [opentelemetry_experimental/v0.6.0] - 2026-09-15
 

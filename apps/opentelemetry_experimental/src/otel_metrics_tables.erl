@@ -30,8 +30,7 @@
          match_streams/3,
          foreach_instrument/2,
          lookup_instrument/3,
-         lookup_explicit_histogram_bucket_counts/5,
-         lookup_sum_checkpoint/5]).
+         lookup_explicit_histogram_bucket_counts/5]).
 
 -include("otel_metrics.hrl").
 -include("otel_view.hrl").
@@ -104,11 +103,6 @@ lookup_instrument(InstrumentsTab, Meter, Name) ->
 -spec lookup_explicit_histogram_bucket_counts(ets:table(), atom(), opentelemetry:attributes_map(), reference(), number()) -> counters:counters_ref().
 lookup_explicit_histogram_bucket_counts(Table, Name, Attributes, ReaderId, Generation) ->
     ets_lookup_element(Table, {Name, Attributes, ReaderId, Generation}, #explicit_histogram_aggregation.bucket_counts, false).
-
--spec lookup_sum_checkpoint(ets:table(), atom(), opentelemetry:attributes_map(), reference(), number()) -> number().
-lookup_sum_checkpoint(Tab, Name, Attributes, ReaderId, Generation) ->
-    ets_lookup_element(Tab, {Name, Attributes, ReaderId, Generation},
-                       #sum_aggregation.checkpoint, 0).
 
 -if(?OTP_RELEASE >= 26).
 ets_lookup_element(Tab, Key, Pos, Default) ->

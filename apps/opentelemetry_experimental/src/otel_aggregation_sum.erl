@@ -21,7 +21,7 @@
 
 -export([init/2,
          aggregate/7,
-         collect/5]).
+         collect/4]).
 
 -include("otel_metrics.hrl").
 -include_lib("opentelemetry_api_experimental/include/otel_metrics.hrl").
@@ -36,11 +36,9 @@
 -eqwalizer({nowarn_function, aggregate/7}).
 -dialyzer({nowarn_function, checkpoint/3}).
 -dialyzer({nowarn_function, aggregate/7}).
--dialyzer({nowarn_function, collect/5}).
+-dialyzer({nowarn_function, collect/4}).
 -dialyzer({nowarn_function, maybe_delete_old_generation/4}).
 -dialyzer({nowarn_function, datapoint/7}).
--dialyzer({nowarn_function, generation_rows/4}).
--dialyzer({nowarn_function, carry/3}).
 
 init(#stream{name=Name,
              reader=ReaderId,
@@ -198,7 +196,7 @@ collect(Tab, ExemplarsTab, Stream=#stream{name=Name,
                                           temporality=Temporality,
                                           is_monotonic=IsMonotonic,
                                           forget=Forget,
-                                          exemplar_reservoir=ExemplarReservoir}, Generation0, complete) ->
+                                          exemplar_reservoir=ExemplarReservoir}, Generation0) ->
     CollectionStartTime = opentelemetry:timestamp(),
     Generation = case Forget of
                      true ->
@@ -209,43 +207,25 @@ collect(Tab, ExemplarsTab, Stream=#stream{name=Name,
 
     checkpoint(Tab, Stream, Generation),
 
-    AttributesAggregation = generation_rows(Tab, Name, ReaderId, Generation),
+    %% eqwalizer:ignore matchspecs mess with the typing
+    Select = [{#sum_aggregation{key={Name, '_', ReaderId, '$1'}, _='_'},
+               [{'=<', '$1', {const, Generation}}],
+               ['$_']}],
+    {AttributesAggregation, Older} =
+        lists:partition(fun(#sum_aggregation{key={_, _, _, G}}) -> G =:= Generation end, ets:select(Tab, Select)),
+    %% a stream skipped while its callback raised keeps an older generation than
+    %% Generation-1, so each series is compared to its newest older row
+    Previous = maps:from_list([{Attributes, Checkpoint}
+                               || #sum_aggregation{key={_, Attributes, _, _}, checkpoint=Checkpoint}
+                                      <- lists:keysort(#sum_aggregation.key, Older)]),
     Result = #sum{aggregation_temporality=Temporality,
                   is_monotonic=IsMonotonic,
-                  datapoints=[datapoint(Tab, ExemplarReservoir, ExemplarsTab, CollectionStartTime, InstrumentTemporality, Temporality, SumAgg) || SumAgg <- AttributesAggregation]},
+                  datapoints=[datapoint(Previous, ExemplarReservoir, ExemplarsTab, CollectionStartTime, InstrumentTemporality, Temporality, SumAgg) || SumAgg <- AttributesAggregation]},
 
     %% would be nice to do this in the reader so its not duplicated in each aggregator
     maybe_delete_old_generation(Tab, Name, ReaderId, Generation),
 
-    Result;
-collect(Tab, ExemplarsTab, #stream{name=Name,
-                                   reader=ReaderId,
-                                   temporality=Temporality,
-                                   is_monotonic=IsMonotonic,
-                                   forget=true,
-                                   exemplar_reservoir=ExemplarReservoir}, Generation, incomplete) ->
-    Partial = [Key || #sum_aggregation{key=Key} <- generation_rows(Tab, Name, ReaderId, Generation)],
-    Baseline = case Temporality of
-                   ?TEMPORALITY_DELTA ->
-                       [carry(Tab, Row, Generation) || Row <- generation_rows(Tab, Name, ReaderId, Generation - 1)];
-                   _ ->
-                       []
-               end,
-    otel_aggregation:discard(Tab, ExemplarsTab, ExemplarReservoir, Partial, Baseline),
-    maybe_delete_old_generation(Tab, Name, ReaderId, Generation),
-    #sum{aggregation_temporality=Temporality,
-         is_monotonic=IsMonotonic,
-         datapoints=[]};
-collect(_Tab, _ExemplarsTab, #stream{temporality=Temporality,
-                                     is_monotonic=IsMonotonic}, _Generation, incomplete) ->
-    #sum{aggregation_temporality=Temporality,
-         is_monotonic=IsMonotonic,
-         datapoints=[]}.
-
-carry(Tab, Row=#sum_aggregation{key={Name, Attributes, ReaderId, _}}, Generation) ->
-    Key = {Name, Attributes, ReaderId, Generation},
-    ets:insert(Tab, Row#sum_aggregation{key=Key}),
-    Key.
+    Result.
 
 %% 0 means it is either cumulative or the first generation with nothing older to delete
 maybe_delete_old_generation(_Tab, _Name, _ReaderId, 0) ->
@@ -260,12 +240,8 @@ maybe_delete_old_generation(Tab, Name, ReaderId, Generation) ->
                [true]}],
     ets:select_delete(Tab, Select).
 
-generation_rows(Tab, Name, ReaderId, Generation) ->
-    %% eqwalizer:ignore matchspecs mess with the typing
-    ets:select(Tab, [{#sum_aggregation{key={Name, '_', ReaderId, Generation}, _='_'}, [], ['$_']}]).
-
 %% nothing special to do if the instrument temporality and view temporality are the same
-datapoint(_Tab, ExemplarReservoir, ExemplarsTab, CollectionStartTime, Temporality, Temporality, #sum_aggregation{key=Key={_, Attributes, _, _},
+datapoint(_Previous, ExemplarReservoir, ExemplarsTab, CollectionStartTime, Temporality, Temporality, #sum_aggregation{key=Key={_, Attributes, _, _},
                                                                                                                  start_time=StartTime,
                                                                                                                  checkpoint=Value}) ->
     Exemplars = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, Key),
@@ -279,7 +255,7 @@ datapoint(_Tab, ExemplarReservoir, ExemplarsTab, CollectionStartTime, Temporalit
       };
 %% converting an instrument of delta temporality to cumulative means we need to add the
 %% previous value to the current because the actual value is only a delta
-datapoint(_Tab, ExemplarReservoir, ExemplarsTab, Time, _, ?TEMPORALITY_CUMULATIVE, #sum_aggregation{key=Key={_Name, Attributes, _ReaderId, _Generation},
+datapoint(_Previous, ExemplarReservoir, ExemplarsTab, Time, _, ?TEMPORALITY_CUMULATIVE, #sum_aggregation{key=Key={_Name, Attributes, _ReaderId, _Generation},
                                                                                                     start_time=StartTime,
                                                                                                     previous_checkpoint=PreviousCheckpoint,
                                                                                                     checkpoint=Value}) ->
@@ -294,16 +270,12 @@ datapoint(_Tab, ExemplarReservoir, ExemplarsTab, Time, _, ?TEMPORALITY_CUMULATIV
       };
 %% converting an instrument of cumulative temporality to delta means subtracting the
 %% value of the previous collection, if one exists.
-%% because we use a generation counter to reset delta aggregates the previous value
-%% has to be looked up with an ets lookup of the previous generation
-datapoint(Tab, ExemplarReservoir, ExemplarsTab, Time, _, ?TEMPORALITY_DELTA, #sum_aggregation{key=Key={Name, Attributes, ReaderId, Generation},
+datapoint(Previous, ExemplarReservoir, ExemplarsTab, Time, _, ?TEMPORALITY_DELTA, #sum_aggregation{key=Key={_, Attributes, _, _},
                                                                                               start_time=StartTime,
                                                                                               checkpoint=Value}) ->
-    %% converting from cumulative to delta by grabbing the last generation and subtracting it
-    %% can't use `previous_checkpoint' because with delta metrics have their generation changed
+    %% can't use `previous_checkpoint' because delta metrics have their generation changed
     %% at each collection
-    PreviousCheckpoint =
-        otel_metrics_tables:lookup_sum_checkpoint(Tab, Name, Attributes, ReaderId, Generation-1),
+    PreviousCheckpoint = maps:get(Attributes, Previous, 0),
     Exemplars = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, Key),
     #datapoint{
        attributes=binary_to_term(Attributes),

@@ -244,20 +244,7 @@ collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId) ->
     Key = ets:first(StreamsTab),
 
     Generation = inc_checkpoint_generation(ReaderId),
-    Incomplete = incomplete_streams(StreamsTab, ReaderId, Raised),
-    collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Generation, ReaderId, Incomplete, [], Key).
-
-%% Rows are keyed by stream name, not instrument, so a stream whose name
-%% another stream of this reader shares is collected as complete: its rows
-%% can't be told apart from the other stream's.
-incomplete_streams(_StreamsTab, _ReaderId, []) ->
-    [];
-incomplete_streams(StreamsTab, ReaderId, Raised) ->
-    RaisedKeys = [{Meter, Name} || #instrument{meter={_, Meter}, name=Name} <- Raised],
-    Streams = [Stream || {_, Stream=#stream{reader=Id}} <- ets:tab2list(StreamsTab), Id =:= ReaderId],
-    [Stream || Stream=#stream{name=Name, instrument=#instrument{meter={_, Meter}, name=InstrumentName}} <- Streams,
-               lists:member({Meter, InstrumentName}, RaisedKeys),
-               [S || S=#stream{name=N} <- Streams, N =:= Name] =:= [Stream]].
+    collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Generation, ReaderId, Raised, [], Key).
 
 run_callbacks(ReaderId, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab) ->
     try ets:lookup_element(CallbacksTab, ReaderId, 2) of
@@ -268,20 +255,20 @@ run_callbacks(ReaderId, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab) ->
             []
     end.
 
-collect_(_CallbacksTab, _StreamsTab, _MetricsTab, _ExemplarsTab, _Generation, _ReaderId, _Incomplete, MetricsAcc, '$end_of_table') ->
+collect_(_CallbacksTab, _StreamsTab, _MetricsTab, _ExemplarsTab, _Generation, _ReaderId, _Raised, MetricsAcc, '$end_of_table') ->
     MetricsAcc;
-collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Generation, ReaderId, Incomplete, MetricsAcc, Key) ->
-    Streams = ets:lookup_element(StreamsTab, Key, 2),
-    collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Generation, ReaderId, Incomplete,
-             checkpoint_metrics(MetricsTab,
-                                ExemplarsTab,
-                                Generation,
-                                ReaderId,
-                                Incomplete,
-                                Streams) ++ MetricsAcc,
-             ets:next(StreamsTab, Key)).
+collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Generation, ReaderId, Raised, MetricsAcc, Key) ->
+    Metrics = case lists:member(Key, Raised) of
+                  true ->
+                      [];
+                  false ->
+                      checkpoint_metrics(MetricsTab, ExemplarsTab, Generation, ReaderId,
+                                         ets:lookup_element(StreamsTab, Key, 2))
+              end,
+    collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Generation, ReaderId, Raised,
+             Metrics ++ MetricsAcc, ets:next(StreamsTab, Key)).
 
-checkpoint_metrics(MetricsTab, ExemplarsTab, Generation, Id, Incomplete, Streams) ->
+checkpoint_metrics(MetricsTab, ExemplarsTab, Generation, Id, Streams) ->
     lists:foldl(fun(#stream{aggregation_module=otel_aggregation_drop}, Acc) ->
                         Acc;
                    (Stream=#stream{name=Name,
@@ -293,18 +280,11 @@ checkpoint_metrics(MetricsTab, ExemplarsTab, Generation, Id, Incomplete, Streams
                         Data = AggregationModule:collect(MetricsTab,
                                                          ExemplarsTab,
                                                          Stream,
-                                                         Generation,
-                                                         completeness(Stream, Incomplete)),
+                                                         Generation),
                         [metric(Instrument, Name, Description, Unit, Data) | Acc];
                    (_, Acc) ->
                         Acc
                 end, [], Streams).
-
-completeness(Stream, Incomplete) ->
-    case lists:member(Stream, Incomplete) of
-        true -> incomplete;
-        false -> complete
-    end.
 
 metric(#instrument{meter={_, Meter=#meter{}}}, Name, Description, Unit, Data) ->
     #metric{scope=otel_meter_default:scope(Meter),
