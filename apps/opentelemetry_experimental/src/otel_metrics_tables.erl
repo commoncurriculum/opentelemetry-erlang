@@ -26,7 +26,8 @@
 
          insert_instrument/4,
          insert_stream/4,
-         insert_callback/5,
+         insert_callback/4,
+         callbacks/1,
          match_streams/3,
          foreach_instrument/2,
          lookup_instrument/3,
@@ -43,7 +44,7 @@ instruments_tab(Name) ->
                                                                    protected]).
 
 callbacks_tab(Name) ->
-    ets:new(list_to_atom(lists:concat([callbacks, "_", Name])), [bag,
+    ets:new(list_to_atom(lists:concat([callbacks, "_", Name])), [set,
                                                                  named_table,
                                                                  {keypos, 1},
                                                                  protected]).
@@ -75,10 +76,17 @@ insert_instrument(InstrumentsTab, Meter, Name, Instrument) ->
 insert_stream(StreamsTab, Meter, Name, Stream) ->
     ets:insert(StreamsTab, {{Meter, Name}, Stream}).
 
--spec insert_callback(ets:table(), reference(), otel_instrument:callback(),
-                      otel_instrument:callback_args(), otel_instrument:t()) -> true.
-insert_callback(CallbacksTab, ReaderId, Callback, CallbackArgs, Instrument)->
-    ets:insert(CallbacksTab, {ReaderId, {Callback, CallbackArgs, Instrument}}).
+-type callback() :: {otel_instrument:callback(), otel_instrument:callback_args(),
+                      otel_instrument:t() | [otel_instrument:t()]}.
+
+-spec insert_callback(ets:table(), otel_instrument:callback(), otel_instrument:callback_args(),
+                      otel_instrument:t() | [otel_instrument:t()]) -> true.
+insert_callback(CallbacksTab, Callback, CallbackArgs, Instruments) ->
+    ets:insert(CallbacksTab, {{Callback, CallbackArgs, Instruments}}).
+
+-spec callbacks(ets:table()) -> [callback()].
+callbacks(CallbacksTab) ->
+    [Callback || {Callback} <- ets:tab2list(CallbacksTab)].
 
 -spec match_streams(ets:table(), #meter{}, atom()) -> [#stream{}].
 match_streams(StreamsTab, Meter, Name) ->

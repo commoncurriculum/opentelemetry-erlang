@@ -235,13 +235,8 @@ collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, ReaderId) ->
     collect_(CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Generation, ReaderId, [], Key).
 
 run_callbacks(ReaderId, CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab) ->
-    try ets:lookup_element(CallbacksTab, ReaderId, 2) of
-        Callbacks ->
-            otel_observables:run_callbacks(Callbacks, ReaderId, StreamsTab, MetricsTab, ExemplarsTab)
-    catch
-        error:badarg ->
-            []
-    end.
+    otel_observables:run_callbacks(otel_metrics_tables:callbacks(CallbacksTab),
+                                   ReaderId, StreamsTab, MetricsTab, ExemplarsTab).
 
 collect_(_CallbacksTab, _StreamsTab, _MetricsTab, _ExemplarsTab, _Generation, _ReaderId, MetricsAcc, '$end_of_table') ->
     MetricsAcc;

@@ -125,7 +125,7 @@ all() ->
      float_simple_fixed_exemplars, explicit_histogram_exemplars, trace_based_exemplars,
      observable_exemplars, simple_producer, fail_name_instrument_lookup,
      force_flush_outlasting_the_call_timeout, callback_registered_before_a_reader_registers,
-     measurement_recorded_as_the_application_starts
+     repeated_callback_registration_converges, measurement_recorded_as_the_application_starts
     ].
 
 init_per_suite(Config) ->
@@ -2433,6 +2433,26 @@ callback_registered_before_a_reader_registers(_Config) ->
         5000 -> ct:fail(no_export)
     end.
 
+repeated_callback_registration_converges(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    Counter = otel_observable_counter:create(Meter, a_observable_counter, #{}),
+    Self = self(),
+    Callback = fun(_) -> Self ! callback_ran, [{a_observable_counter, [{4, #{}}]}] end,
+    Server = whereis(?GLOBAL_METER_PROVIDER_REG_NAME),
+    ok = otel_meter:register_callback(Meter, [Counter], Callback, []),
+    true = erlang:garbage_collect(Server),
+    {memory, Before} = erlang:process_info(Server, memory),
+
+    _ = [ok = otel_meter:register_callback(Meter, [Counter], Callback, []) || _ <- lists:seq(1, 10000)],
+
+    true = erlang:garbage_collect(Server),
+    {memory, After} = erlang:process_info(Server, memory),
+    ?assert(After - Before < 1000000, {Before, After}),
+
+    otel_meter_server:force_flush(),
+    ?assertMatch([#datapoint{value=4}], receive_datapoints(a_observable_counter)),
+    ?assertEqual(1, count_received(callback_ran)).
+
 measurement_recorded_as_the_application_starts(_Config) ->
     Meter = opentelemetry_experimental:get_meter(),
     _ = otel_meter:create_counter(Meter, a_counter, #{}),
@@ -2447,6 +2467,13 @@ receive_datapoints(Name) ->
         {otel_metric, #metric{name=Name, data=#sum{datapoints=Datapoints}}} -> Datapoints
     after
         5000 -> ct:fail({no_export, Name})
+    end.
+
+count_received(Message) ->
+    receive
+        Message -> 1 + count_received(Message)
+    after
+        0 -> 0
     end.
 
 init({blocking, Pid}) ->
