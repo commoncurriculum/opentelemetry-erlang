@@ -25,10 +25,10 @@
 
 -define(SERVER, ?MODULE).
 
-start_link(ProviderSup, Opts) ->
-    supervisor:start_link(?MODULE, [ProviderSup, Opts]).
+start_link(MeterServer, Opts) ->
+    supervisor:start_link(?MODULE, [MeterServer, Opts]).
 
-init([ProviderSup, Opts]) ->
+init([MeterServer, Opts]) ->
     Readers = maps:get(readers, Opts, []),
 
     SupFlags = #{strategy => one_for_one,
@@ -37,7 +37,7 @@ init([ProviderSup, Opts]) ->
     ChildSpecs = [begin
                       ReaderId = make_ref(),
                       #{id => ReaderId,
-                        start => {Module, start_link, [ReaderId, ProviderSup, ReaderConfig]},
+                        start => {Module, start_link, [ReaderId, MeterServer, ReaderConfig]},
                         type => worker,
                         restart => permanent,
                         shutdown => 1000}

@@ -124,7 +124,8 @@ all() ->
      async_attribute_removal, sync_cumulative_histogram, simple_fixed_exemplars,
      float_simple_fixed_exemplars, explicit_histogram_exemplars, trace_based_exemplars,
      observable_exemplars, simple_producer, fail_name_instrument_lookup,
-     force_flush_outlasting_the_call_timeout, callback_registered_before_a_reader_registers
+     force_flush_outlasting_the_call_timeout, callback_registered_before_a_reader_registers,
+     measurement_recorded_as_the_application_starts
     ].
 
 init_per_suite(Config) ->
@@ -152,7 +153,7 @@ init_per_testcase(provider_test, Config) ->
                               #{name => view_c,
                                 selector => #{instrument_name => a_counter}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(multiple_readers, Config) ->
@@ -167,7 +168,7 @@ init_per_testcase(multiple_readers, Config) ->
                                             default_aggregation_mapping =>
                                                 #{?KIND_COUNTER => otel_aggregation_drop}}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(delta_counter, Config) ->
@@ -178,7 +179,7 @@ init_per_testcase(delta_counter, Config) ->
     ok = application:set_env(opentelemetry_experimental, readers, [#{module => otel_metric_reader,
                                                                      config => #{exporter => {otel_metric_exporter_pid, self()}}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(cumulative_counter, Config) ->
@@ -189,7 +190,7 @@ init_per_testcase(cumulative_counter, Config) ->
                                                                                  default_temporality_mapping =>
                                                                                      CumulativeCounterTemporality}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(delta_explicit_histograms, Config) ->
@@ -200,7 +201,7 @@ init_per_testcase(delta_explicit_histograms, Config) ->
                                                                                  default_temporality_mapping =>
                                                                                      DeltaHistogramTemporality}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(sync_delta_histogram, Config) ->
@@ -211,7 +212,7 @@ init_per_testcase(sync_delta_histogram, Config) ->
                                                                                  default_temporality_mapping =>
                                                                                      DeltaHistogramTemporality}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(sync_cumulative_histogram, Config) ->
@@ -222,7 +223,7 @@ init_per_testcase(sync_cumulative_histogram, Config) ->
                                                                                  default_temporality_mapping =>
                                                                                      DeltaHistogramTemporality}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(async_cumulative_page_faults, Config) ->
@@ -230,7 +231,7 @@ init_per_testcase(async_cumulative_page_faults, Config) ->
     ok = application:set_env(opentelemetry_experimental, readers, [#{module => otel_metric_reader,
                                                                      config => #{exporter => {otel_metric_exporter_pid, self()}}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(async_delta_page_faults, Config) ->
@@ -241,7 +242,7 @@ init_per_testcase(async_delta_page_faults, Config) ->
                                                                                  default_temporality_mapping =>
                                                                                      DeltaCounterTemporality}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(delta_observable_counter, Config) ->
@@ -252,7 +253,7 @@ init_per_testcase(delta_observable_counter, Config) ->
                                                                                  default_temporality_mapping =>
                                                                                      DeltaObservableCounterTemporality}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(simple_fixed_exemplars, Config) ->
@@ -264,7 +265,7 @@ init_per_testcase(simple_fixed_exemplars, Config) ->
     ok = application:set_env(opentelemetry_experimental, exemplars_enabled, true),
     ok = application:set_env(opentelemetry_experimental, exemplar_filter, always_on),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(float_simple_fixed_exemplars, Config) ->
@@ -276,7 +277,7 @@ init_per_testcase(float_simple_fixed_exemplars, Config) ->
     ok = application:set_env(opentelemetry_experimental, exemplars_enabled, true),
     ok = application:set_env(opentelemetry_experimental, exemplar_filter, always_on),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(explicit_histogram_exemplars, Config) ->
@@ -288,7 +289,7 @@ init_per_testcase(explicit_histogram_exemplars, Config) ->
     ok = application:set_env(opentelemetry_experimental, exemplars_enabled, true),
     ok = application:set_env(opentelemetry_experimental, exemplar_filter, always_on),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(trace_based_exemplars, Config) ->
@@ -300,7 +301,7 @@ init_per_testcase(trace_based_exemplars, Config) ->
     ok = application:set_env(opentelemetry_experimental, exemplars_enabled, true),
     ok = application:set_env(opentelemetry_experimental, exemplar_filter, trace_based),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(observable_exemplars, Config) ->
@@ -312,7 +313,7 @@ init_per_testcase(observable_exemplars, Config) ->
     ok = application:set_env(opentelemetry_experimental, exemplars_enabled, true),
     ok = application:set_env(opentelemetry_experimental, exemplar_filter, always_on),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(simple_producer, Config) ->
@@ -322,7 +323,7 @@ init_per_testcase(simple_producer, Config) ->
                                                                      config => #{exporter => {otel_metric_exporter_pid, self()},
                                                                                  default_temporality_mapping => default_temporality_mapping()}}]),
     ok = application:set_env(opentelemetry_experimental, metric_producers, [simple_metric_producer]),
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
     Config;
 init_per_testcase(force_flush_outlasting_the_call_timeout, Config) ->
@@ -331,7 +332,7 @@ init_per_testcase(force_flush_outlasting_the_call_timeout, Config) ->
                              [#{module => otel_metric_reader,
                                 config => #{exporter => {?MODULE, {blocking, self()}},
                                             default_temporality_mapping => default_temporality_mapping()}}]),
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
     Config;
 init_per_testcase(_, Config) ->
     application:load(opentelemetry_experimental),
@@ -339,7 +340,7 @@ init_per_testcase(_, Config) ->
                                                                      config => #{exporter => {otel_metric_exporter_pid, self()},
                                                                                  default_temporality_mapping => default_temporality_mapping()}}]),
 
-    ok = start_with_readers(),
+    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
 
 
     Config.
@@ -348,19 +349,6 @@ end_per_testcase(_, _Config) ->
     ok = application:stop(opentelemetry_experimental),
     application:unload(opentelemetry_experimental),
     ok.
-
-start_with_readers() ->
-    {ok, _} = application:ensure_all_started(opentelemetry_experimental),
-    wait_for_readers().
-
-%% a reader registers with the meter server in handle_continue, which runs
-%% before the reader handles any other message
-wait_for_readers() ->
-    _ = [sys:get_state(Pid) || Pid <- reader_pids()],
-    ok.
-
-reader_pids() ->
-    [Pid || {_, Pid, _, _} <- supervisor:which_children(reader_sup()), is_pid(Pid)].
 
 reader_sup() ->
     [{_, ProviderSup, _, _}] = supervisor:which_children(otel_meter_provider_sup),
@@ -1005,16 +993,13 @@ kill_reader(_Config) ->
     %% killer the reader to test that it isn't lost when the reader restarts
     ?assertEqual(ok, otel_counter:add(Ctx, Meter, CounterName, 4, #{<<"c">> => <<"b">>})),
 
-    [{_, ProviderSupPid, _, _}] = supervisor:which_children(otel_meter_provider_sup),
-    {_, ReaderSup, _, _} = lists:keyfind(otel_metric_reader_sup, 1, supervisor:which_children(ProviderSupPid)),
-
+    ReaderSup = reader_sup(),
     [ReaderPid] = [Pid || {_, Pid, _, _} <- supervisor:which_children(ReaderSup), is_pid(Pid)],
     erlang:exit(ReaderPid, kill),
 
     %% loop until a new reader has started
     ?UNTIL([Pid || {_, Pid, _, _} <- supervisor:which_children(ReaderSup),
                    Pid =/= ReaderPid] =/= []),
-    ok = wait_for_readers(),
 
     %% This will create an ignored duplicate Counter since the Instruments table
     %% is owned by the `otel_metrics_server' process
@@ -1070,7 +1055,7 @@ kill_server(_Config) ->
     %% wait until process has died and born again
     ?UNTIL(erlang:whereis(?GLOBAL_METER_PROVIDER_REG_NAME) =/= CurrentPid),
     ?UNTIL(erlang:whereis(?GLOBAL_METER_PROVIDER_REG_NAME) =/= undefined),
-    ok = wait_for_readers(),
+    ?UNTIL(otel_meter_server:get_readers() =/= []),
 
     %% TODO: Agh! need to supervise ETS tables so meter servers can crash and not then
     %% lose all existing Instrument/View matches
@@ -2431,15 +2416,13 @@ callback_registered_before_a_reader_registers(_Config) ->
     otel_meter:register_callback(Meter, [Counter],
                                  fun(_) -> [{a_observable_counter, [{4, #{}}]}] end, []),
 
-    [{_, ProviderSup, _, _}] = supervisor:which_children(otel_meter_provider_sup),
     ReaderId = make_ref(),
     ReaderConfig = #{exporter => {otel_metric_exporter_pid, {late_reader, self()}},
                      default_temporality_mapping => default_temporality_mapping()},
-    {ok, Reader} = supervisor:start_child(reader_sup(),
-                                          #{id => ReaderId,
-                                            start => {otel_metric_reader, start_link,
-                                                      [ReaderId, ProviderSup, ReaderConfig]}}),
-    _ = sys:get_state(Reader),
+    {ok, _} = supervisor:start_child(reader_sup(),
+                                     #{id => ReaderId,
+                                       start => {otel_metric_reader, start_link,
+                                                 [ReaderId, ?GLOBAL_METER_PROVIDER_REG_NAME, ReaderConfig]}}),
 
     otel_meter_server:force_flush(),
 
@@ -2448,6 +2431,22 @@ callback_registered_before_a_reader_registers(_Config) ->
             ?assertMatch([#datapoint{value=4}], Datapoints)
     after
         5000 -> ct:fail(no_export)
+    end.
+
+measurement_recorded_as_the_application_starts(_Config) ->
+    Meter = opentelemetry_experimental:get_meter(),
+    _ = otel_meter:create_counter(Meter, a_counter, #{}),
+    ?assertEqual(ok, otel_counter:add(otel_ctx:new(), Meter, a_counter, 3, #{})),
+
+    otel_meter_server:force_flush(),
+
+    ?assertMatch([#datapoint{value=3}], receive_datapoints(a_counter)).
+
+receive_datapoints(Name) ->
+    receive
+        {otel_metric, #metric{name=Name, data=#sum{datapoints=Datapoints}}} -> Datapoints
+    after
+        5000 -> ct:fail({no_export, Name})
     end.
 
 init({blocking, Pid}) ->

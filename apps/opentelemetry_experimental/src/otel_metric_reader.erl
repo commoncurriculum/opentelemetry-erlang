@@ -34,7 +34,6 @@
          handle_call/3,
          handle_cast/2,
          handle_info/2,
-         handle_continue/2,
          code_change/1]).
 
 -include_lib("opentelemetry_api_experimental/include/otel_metrics.hrl").
@@ -44,7 +43,6 @@
 -record(state,
         {
          exporter,
-         provider_sup :: supervisor:sup_ref(),
          id :: reference(),
          default_aggregation_mapping :: #{otel_instrument:kind() => module()},
          temporality_mapping :: #{otel_instrument:kind() => otel_instrument:temporality()},
@@ -55,16 +53,13 @@
          metrics_tab :: ets:table(),
          exemplars_tab :: ets:table(),
          config :: #{},
-         resource :: otel_resource:t() | undefined,
+         resource :: otel_resource:t(),
          generation_ref :: atomics:atomics_ref(),
          producers :: [otel_metric_producer:t()]
         }).
 
-%% -spec start_link(atom(), map()) -> {ok, pid()} | ignore | {error, term()}.
-%% start_link(ChildId, CallbacksTable, StreamsTable, MetricsTable, Config) ->
-%%     gen_server:start_link({local, ChildId}, ?MODULE, [ChildId, CallbacksTable, StreamsTable, MetricsTable, Config], []).
-start_link(ReaderId, ProviderSup, Config) ->
-    gen_server:start_link(?MODULE, [ReaderId, ProviderSup, Config], []).
+start_link(ReaderId, MeterServer, Config) ->
+    gen_server:start_link(?MODULE, [ReaderId, MeterServer, Config], []).
 
 collect(ReaderPid) ->
     ReaderPid ! collect.
@@ -85,7 +80,7 @@ inc_checkpoint_generation(ReaderId) ->
     GenerationRef = persistent_term:get({?MODULE, ReaderId}),
     atomics:add_get(GenerationRef, 1, 1) - 1.
 
-init([ReaderId, ProviderSup, Config]) ->
+init([ReaderId, MeterServer, Config]) ->
     ExporterModuleConfig = maps:get(exporter, Config, undefined),
     Exporter = otel_exporter_metrics:init(ExporterModuleConfig),
 
@@ -112,32 +107,25 @@ init([ReaderId, ProviderSup, Config]) ->
                 GenerationRef0
         end,
 
+    {CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Resource, Producers} =
+        otel_meter_server:add_metric_reader(MeterServer, ReaderId, self(),
+                                            DefaultAggregationMapping,
+                                            Temporality),
+
     {ok, #state{exporter=Exporter,
-                provider_sup=ProviderSup,
                 id=ReaderId,
                 default_aggregation_mapping=DefaultAggregationMapping,
                 temporality_mapping=Temporality,
                 export_interval_ms=ExporterIntervalMs,
                 tref=TRef,
+                callbacks_tab=CallbacksTab,
+                streams_tab=StreamsTab,
+                metrics_tab=MetricsTab,
+                exemplars_tab=ExemplarsTab,
+                resource=Resource,
                 generation_ref=GenerationRef,
-                producers=[],
-                config=Config}, {continue, register_with_server}}.
-
-handle_continue(register_with_server, State=#state{provider_sup=ProviderSup,
-                                                   id=ReaderId,
-                                                   default_aggregation_mapping=DefaultAggregationMapping,
-                                                   temporality_mapping=Temporality}) ->
-    ServerPid = otel_meter_server_sup:provider_pid(ProviderSup),
-    {CallbacksTab, StreamsTab, MetricsTab, ExemplarsTab, Resource, Producers} =
-        otel_meter_server:add_metric_reader(ServerPid, ReaderId, self(),
-                                            DefaultAggregationMapping,
-                                            Temporality),
-    {noreply, State#state{callbacks_tab=CallbacksTab,
-                          streams_tab=StreamsTab,
-                          metrics_tab=MetricsTab,
-                          exemplars_tab=ExemplarsTab,
-                          resource=Resource,
-                          producers=Producers}}.
+                producers=Producers,
+                config=Config}}.
 
 handle_call(collect, _From, State) ->
     State1 = collect_(State),
