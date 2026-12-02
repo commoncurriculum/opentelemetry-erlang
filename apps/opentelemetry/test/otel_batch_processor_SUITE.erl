@@ -13,6 +13,7 @@ all() ->
      check_table_size_test,
      no_exporter_stays_disabled_test,
      clearing_keeps_the_table_test,
+     concurrent_writers_lose_nothing_test,
      exporting_runner_timeout_test].
 
 %% verifies that after the runner has to be killed for taking too long
@@ -83,7 +84,7 @@ clearing_keeps_the_table_test(_Config) ->
     Self = self(),
     Reader = spawn_link(fun() -> read_table_until_stopped(Self, RegName, 0) end),
     lists:foreach(fun(_) ->
-                          ok = otel_batch_processor:set_exporter(test_processor_clearing, none, []),
+                          ok = gen_statem:call(RegName, {set_exporter, none}),
                           ok = otel_batch_processor:set_exporter(test_processor_clearing, ?MODULE, [])
                   end, lists:seq(1, 500)),
     Reader ! stop,
@@ -105,18 +106,56 @@ read_table_until_stopped(Parent, RegName, Failures) ->
             read_table_until_stopped(Parent, RegName, Failures1)
     end.
 
+concurrent_writers_lose_nothing_test(_Config) ->
+    Exported = counters:new(1, [write_concurrency]),
+    {ok, _Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                           #{name => test_processor_concurrent_writers,
+                                             resource => otel_resource:create([]),
+                                             exporter => {?MODULE, {count, Exported}},
+                                             max_queue_size => infinity,
+                                             scheduled_delay_ms => 1}),
+    Self = self(),
+    Writers = [spawn_opt(fun() -> Self ! {inserted, self(), insert_spans(RegName, 5000, #{})} end,
+                         [link, {priority, low}])
+               || _ <- lists:seq(1, 64)],
+    Results = lists:foldl(fun(Writer, Acc) ->
+                                  receive
+                                      {inserted, Writer, Counts} ->
+                                          maps:merge_with(fun(_, A, B) -> A + B end, Acc, Counts)
+                                  end
+                          end, #{}, Writers),
+    {Inserted, Failed} = maps:take(true, Results),
+    ?assertEqual({#{}, Inserted}, {Failed, wait_for_count(Exported, Inserted, 100)}).
+
+insert_spans(_RegName, 0, Counts) ->
+    Counts;
+insert_spans(RegName, N, Counts) ->
+    Result = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
+    insert_spans(RegName, N - 1, maps:update_with(Result, fun(C) -> C + 1 end, 1, Counts)).
+
+wait_for_count(Counter, Expected, Tries) ->
+    case counters:get(Counter, 1) of
+        Expected ->
+            Expected;
+        Count when Tries =:= 0 ->
+            Count;
+        _ ->
+            timer:sleep(50),
+            wait_for_count(Counter, Expected, Tries - 1)
+    end.
+
 exporting_runner_timeout_test(_Config) ->
     process_flag(trap_exit, true),
 
     {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
                                           #{name => test_processor1,
                                             resource => otel_resource:create([]),
-                                            exporter => ?MODULE,
+                                            exporter => {?MODULE, hang},
                                             exporting_timeout_ms => 1,
                                             scheduled_delay_ms => 1}),
 
     %% Insert a few spans to make sure runner process will be spawned and killed
-    %% because it hangs for 10 minutes (see export/4 below)
+    %% because it hangs for 10 minutes (see export/3 below)
     true = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
     true = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
 
@@ -127,15 +166,22 @@ exporting_runner_timeout_test(_Config) ->
     after
         200 ->
             ok
-    end.
+    end,
+    true = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}).
 
 %% exporter behaviour
 
-init(_) ->
-    {ok, []}.
+init(Config) ->
+    {ok, Config}.
 
-export(_, _, _, _) ->
-    timer:sleep(timer:minutes(10)).
+export(Tab, _Resource, {count, Exported}) ->
+    counters:add(Exported, 1, ets:info(Tab, size)),
+    timer:sleep(1),
+    success;
+export(_Tab, _Resource, hang) ->
+    timer:sleep(timer:minutes(10));
+export(_Tab, _Resource, _) ->
+    success.
 
 shutdown(_) ->
     ok.
