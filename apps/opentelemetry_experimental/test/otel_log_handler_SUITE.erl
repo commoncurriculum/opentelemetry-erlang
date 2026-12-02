@@ -51,7 +51,8 @@ all() ->
      a_new_grpc_exporter_exports_at_once,
      restarted_exporters_reuse_their_httpc_profile_names,
      the_logs_protocol_variable_is_read,
-     invalid_settings_are_refused].
+     invalid_settings_are_refused,
+     infinite_queue_and_interval_are_accepted].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(opentelemetry_experimental),
@@ -773,6 +774,21 @@ invalid_settings_are_refused(_Config) ->
         emit(warning, <<"still exporting">>),
         ok = otel_log_handler:force_flush(HandlerId),
         receive {logs, Logs} -> ?assertEqual([<<"still exporting">>], bodies(Logs))
+        after 5000 -> ct:fail(no_export) end
+    after
+        _ = logger:remove_handler(HandlerId)
+    end.
+
+infinite_queue_and_interval_are_accepted(_Config) ->
+    HandlerId = ?FUNCTION_NAME,
+    ok = add_handler(HandlerId, #{level => warning,
+                                  exporter => {?MODULE, {logs, self()}},
+                                  max_queue_size => infinity,
+                                  scheduled_delay_ms => infinity}),
+    try
+        emit(warning, <<"exported on flush">>),
+        ok = otel_log_handler:force_flush(HandlerId),
+        receive {logs, Logs} -> ?assertEqual([<<"exported on flush">>], bodies(Logs))
         after 5000 -> ct:fail(no_export) end
     after
         _ = logger:remove_handler(HandlerId)

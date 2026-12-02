@@ -69,7 +69,7 @@
                exporter_config      :: {module(), term()} | undefined,
                resource             :: otel_resource:t(),
                queue_counts         :: atomics:atomics_ref(),
-               scheduled_delay_ms   :: integer(),
+               scheduled_delay_ms   :: pos_integer() | infinity,
 
                config     :: config(),
                batch      :: #{opentelemetry:instrumentation_scope() => [logger:log_event()]},
@@ -164,10 +164,15 @@ changing_config(_SetOrUpdate, OldConfig=#{regname := RegName, pid := Pid, queue_
 %% These are only used once the process is running, where a bad value crashes it after logger has
 %% already accepted the config.
 invalid_settings(Config) ->
-    [Setting || Setting={_Key, Value} <- maps:to_list(maps:with([scheduled_delay_ms,
-                                                                  max_queue_size,
-                                                                  max_export_batch_size], Config)),
-                not (is_integer(Value) andalso Value > 0)].
+    [Setting || Setting={Key, Value} <- maps:to_list(maps:with([scheduled_delay_ms,
+                                                                 max_queue_size,
+                                                                 max_export_batch_size], Config)),
+                not valid_setting(Key, Value)].
+
+valid_setting(Key, infinity) when Key =:= scheduled_delay_ms ; Key =:= max_queue_size ->
+    true;
+valid_setting(_Key, Value) ->
+    is_integer(Value) andalso Value > 0.
 
 %%%-----------------------------------------------------------------
 %%% Handler being removed
