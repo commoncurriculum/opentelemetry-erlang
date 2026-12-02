@@ -16,8 +16,11 @@ all() ->
      concurrent_writers_lose_nothing_test,
      every_scope_is_exported_test,
      span_written_during_an_export_goes_out_in_the_next_export_test,
-     terminate_with_a_runner_mid_drain_exports_everything_test,
+     terminate_with_a_runner_exporting_exports_everything_test,
      terminate_exports_spans_accepted_while_it_drains_test,
+     terminate_is_not_held_up_by_writers_killed_mid_insert_test,
+     infinite_exporting_timeout_test,
+     pending_spans_are_drained_before_inserts_are_reenabled_test,
      terminate_lets_the_runner_finish_before_shutting_the_exporter_down_test,
      slow_runner_does_not_outlast_the_supervisor_shutdown_test,
      set_exporter_waits_for_the_running_export_test,
@@ -175,7 +178,7 @@ span_written_during_an_export_goes_out_in_the_next_export_test(_Config) ->
             ?assertEqual(1, Count)
     end.
 
-terminate_with_a_runner_mid_drain_exports_everything_test(_Config) ->
+terminate_with_a_runner_exporting_exports_everything_test(_Config) ->
     Exported = counters:new(1, [write_concurrency]),
     ok = logger:add_handler(?FUNCTION_NAME, ?MODULE, #{level => error, config => #{pid => self()}}),
     {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
@@ -239,6 +242,70 @@ stop_with_suspended_writers(I) ->
                                   end
                           end, #{}, Writers),
     #{failed => maps:remove(true, Written), lost => maps:get(true, Written, 0) - Exported}.
+
+terminate_is_not_held_up_by_writers_killed_mid_insert_test(_Config) ->
+    Exported = counters:new(1, []),
+    {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                          #{name => test_processor_killed_writers,
+                                            resource => otel_resource:create([]),
+                                            exporter => {?MODULE, discard},
+                                            max_queue_size => infinity,
+                                            scheduled_delay_ms => timer:minutes(10)}),
+    true = unlink(Pid),
+    lists:foreach(fun(_) -> kill_writers_mid_insert(RegName) end, lists:seq(1, 200)),
+    ok = gen_statem:call(RegName, {set_exporter, none}),
+    ok = otel_batch_processor:set_exporter(test_processor_killed_writers, ?MODULE, {count, Exported}),
+    #{true := 100} = insert_spans(RegName, scope(1), 100, #{}),
+    Started = erlang:monotonic_time(millisecond),
+    ok = gen_statem:stop(RegName, shutdown, infinity),
+    Took = erlang:monotonic_time(millisecond) - Started,
+    ?assertEqual({true, 100}, {Took < 1000, counters:get(Exported, 1)}).
+
+kill_writers_mid_insert(RegName) ->
+    Span = generate_span(),
+    Writers = [spawn(fun Write() ->
+                             _ = otel_batch_processor:on_end(Span, #{reg_name => RegName}),
+                             Write()
+                     end) || _ <- lists:seq(1, 64)],
+    Monitors = [erlang:monitor(process, Writer) || Writer <- Writers],
+    [exit(Writer, kill) || Writer <- Writers],
+    [receive {'DOWN', Mon, process, _, _} -> ok end || Mon <- Monitors].
+
+infinite_exporting_timeout_test(_Config) ->
+    {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                          #{name => test_processor_infinite_timeout,
+                                            resource => otel_resource:create([]),
+                                            exporter => {?MODULE, {notify, self()}},
+                                            exporting_timeout_ms => infinity,
+                                            scheduled_delay_ms => timer:minutes(10)}),
+    true = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
+    otel_batch_processor:force_flush(#{reg_name => RegName}),
+    First = receive {exported, N1} -> N1 end,
+    true = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
+    otel_batch_processor:force_flush(#{reg_name => RegName}),
+    Second = receive {exported, N2} -> N2 end,
+    ?assertEqual({1, 1, true}, {First, Second, is_process_alive(Pid)}).
+
+pending_spans_are_drained_before_inserts_are_reenabled_test(_Config) ->
+    {ok, _Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                           #{name => test_processor_drain_then_enable,
+                                             resource => otel_resource:create([]),
+                                             exporter => ?MODULE,
+                                             max_queue_size => 200000,
+                                             check_table_size_ms => 1,
+                                             scheduled_delay_ms => timer:minutes(10)}),
+    ok = insert_until_dropped(RegName, 0),
+    otel_batch_processor:force_flush(#{reg_name => RegName}),
+    _ = sys:get_state(RegName),
+    timer:sleep(5),
+    ?assertEqual({0, true}, {ets:info(RegName, size),
+                             otel_batch_processor:on_end(generate_span(), #{reg_name => RegName})}).
+
+insert_until_dropped(RegName, N) ->
+    case insert_spans(RegName, scope(N rem 50), 100, #{}) of
+        #{dropped := _} -> ok;
+        _ -> insert_until_dropped(RegName, N + 1)
+    end.
 
 write_until_stopped(RegName, Span, Counts) ->
     case otel_batch_processor:on_end(Span, #{reg_name => RegName}) of

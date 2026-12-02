@@ -64,9 +64,9 @@
 -record(data, {exporter             :: {module(), term()} | undefined,
                exporter_config      :: {module(), term()} | undefined | none,
                resource             :: otel_resource:t() | undefined,
-               runner               :: {pid(), integer()} | undefined,
+               runner               :: {pid(), integer() | infinity} | undefined,
                max_queue_size       :: integer() | infinity,
-               exporting_timeout_ms :: integer(),
+               exporting_timeout_ms :: integer() | infinity,
                check_table_size_ms  :: integer() | infinity,
                scheduled_delay_ms   :: integer(),
                reg_name             :: atom()}).
@@ -77,8 +77,6 @@
 -define(DEFAULT_CHECK_TABLE_SIZE_MS, timer:seconds(1)).
 
 -define(GATE_KEY(RegName), {?MODULE, gate, RegName}).
--define(ENABLED, 1).
--define(WRITERS, 2).
 
 -ifdef(TEST).
 -export([table_to_list/1]).
@@ -152,7 +150,8 @@ init([Args=#{reg_name := RegName}]) ->
     %% Resource = otel_tracer_provider:resource(),
 
     _ = new_export_table(RegName),
-    persistent_term:put(?GATE_KEY(RegName), atomics:new(2, [])),
+    persistent_term:put(?GATE_KEY(RegName), {atomics:new(1, []),
+                                             ets:new(otel_batch_processor_writers, [public, {write_concurrency, true}])}),
 
     %% only enable export table if there is going to be an exporter
     case maps:get(exporter, Args, none) of
@@ -225,7 +224,7 @@ exporting(enter, _OldState, Data=#data{exporting_timeout_ms=ExportingTimeout,
             %% so we rely on a timeout to trigger the transition to `idle'
             {keep_state, Data#data{runner=undefined}, [{state_timeout, 0, empty_table}]};
         {ok, RunnerPid} ->
-            {keep_state, Data#data{runner={RunnerPid, erlang:monotonic_time(millisecond) + ExportingTimeout}},
+            {keep_state, Data#data{runner={RunnerPid, deadline(ExportingTimeout)}},
              [{state_timeout, ExportingTimeout, exporting_timeout},
               {{timeout, export_spans}, SendInterval, export_spans}]}
     end;
@@ -337,40 +336,65 @@ clear_table_and_disable(RegName) ->
     ets:delete_all_objects(RegName).
 
 enable(RegName)->
-    atomics:put(persistent_term:get(?GATE_KEY(RegName)), ?ENABLED, 1).
+    {Enabled, _Writers} = persistent_term:get(?GATE_KEY(RegName)),
+    atomics:put(Enabled, 1, 1).
 
 disable(RegName) ->
-    atomics:put(persistent_term:get(?GATE_KEY(RegName)), ?ENABLED, 0).
+    {Enabled, _Writers} = persistent_term:get(?GATE_KEY(RegName)),
+    _ = atomics:exchange(Enabled, 1, 0),
+    ok.
 
-%% a writer that saw inserts enabled may not have inserted yet
+%% a writer that saw inserts enabled may not have inserted yet; a writer that
+%% was killed before it could deregister is dead, so it does not hold this up
 await_writers(RegName, Deadline) ->
-    case atomics:get(persistent_term:get(?GATE_KEY(RegName)), ?WRITERS) =:= 0 orelse until(Deadline) =:= 0 of
+    {_Enabled, Writers} = persistent_term:get(?GATE_KEY(RegName)),
+    case lists:any(fun({Writer}) -> is_process_alive(Writer) end, ets:tab2list(Writers))
+        andalso until(Deadline) > 0 of
         true ->
-            ok;
-        false ->
             timer:sleep(1),
-            await_writers(RegName, Deadline)
+            await_writers(RegName, Deadline);
+        false ->
+            ok
     end.
 
 do_insert(RegName, Span) ->
     try
-        Gate = persistent_term:get(?GATE_KEY(RegName)),
-        atomics:add(Gate, ?WRITERS, 1),
-        try
-            case atomics:get(Gate, ?ENABLED) of
-                1 ->
-                    ets:insert(RegName, Span);
-                0 ->
-                    dropped
-            end
-        after
-            atomics:sub(Gate, ?WRITERS, 1)
+        {Enabled, Writers} = persistent_term:get(?GATE_KEY(RegName)),
+        case register_writer(Writers) of
+            true ->
+                try
+                    %% read-modify-writes order this read after the registration, as
+                    %% the exchange in disable/1 orders terminate's read of the writers
+                    case atomics:add_get(Enabled, 1, 0) of
+                        1 -> ets:insert(RegName, Span);
+                        0 -> dropped
+                    end
+                after
+                    deregister_writer(Writers)
+                end;
+            false ->
+                dropped
         end
     catch
         error:badarg ->
             {error, no_batch_span_processor};
         _:_ ->
             {error, other}
+    end.
+
+%% the writers table is gone once the processor has stopped
+register_writer(Writers) ->
+    try
+        ets:insert(Writers, {self()})
+    catch
+        error:badarg -> false
+    end.
+
+deregister_writer(Writers) ->
+    try
+        ets:delete(Writers, self())
+    catch
+        error:badarg -> true
     end.
 
 complete_exporting(Data) ->
@@ -395,6 +419,13 @@ kill_runner(Data=#data{runner={RunnerPid, _}}) ->
             Data#data{runner=undefined}
     end.
 
+deadline(infinity) ->
+    infinity;
+deadline(Timeout) ->
+    erlang:monotonic_time(millisecond) + Timeout.
+
+until(infinity) ->
+    infinity;
 until(Deadline) ->
     max(0, Deadline - erlang:monotonic_time(millisecond)).
 
@@ -426,17 +457,22 @@ export_spans(#data{exporter=Exporter,
             %% nothing to do if the table is empty
             ok;
         _ ->
-            %% set the table to accept inserts
+            %% drained here so a size check cannot see the old size after inserts are enabled
+            Batch = take_batch(RegName),
             enable(RegName),
 
             Self = self(),
-            RunnerPid = erlang:spawn_link(fun() -> send_spans(Self, Resource, Exporter, RegName) end),
+            RunnerPid = erlang:spawn_link(fun() -> send_spans(Self, Resource, Exporter) end),
+            ets:give_away(Batch, RunnerPid, export),
             {ok, RunnerPid}
     end.
 
-send_spans(FromPid, Resource, Exporter, Table) ->
-    export(Exporter, Resource, take_batch(Table)),
-    completed(FromPid).
+send_spans(FromPid, Resource, Exporter) ->
+    receive
+        {'ETS-TRANSFER', Batch, FromPid, export} ->
+            export(Exporter, Resource, Batch),
+            completed(FromPid)
+    end.
 
 %% takes each scope present when the drain starts once, so sustained writes
 %% cannot keep it going; spans inserted meanwhile wait for the next export
