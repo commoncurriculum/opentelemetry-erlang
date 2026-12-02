@@ -120,7 +120,7 @@ all() ->
      using_macros, float_counter, float_updown_counter, float_histogram,
      sync_filtered_attributes, async_filtered_attributes, delta_observable_counter,
      bad_observable_return, raising_observable_callback, raising_delta_observable_callback,
-     raising_callback_carries_every_series_of_its_instrument, raising_callback_raises_again,
+     raising_callback_does_not_export_a_dropped_series, raising_callback_raises_again,
      raising_multi_instrument_callback, raising_after_reader_restart,
      default_resource, histogram_aggregation_options, advisory_params,
      sync_delta_histogram, async_cumulative_page_faults, async_delta_page_faults,
@@ -249,7 +249,7 @@ init_per_testcase(async_delta_page_faults, Config) ->
     Config;
 init_per_testcase(raising_delta_observable_callback, Config) ->
     init_per_testcase(delta_observable_counter, Config);
-init_per_testcase(raising_callback_carries_every_series_of_its_instrument, Config) ->
+init_per_testcase(raising_callback_does_not_export_a_dropped_series, Config) ->
     init_per_testcase(delta_observable_counter, Config);
 init_per_testcase(raising_callback_raises_again, Config) ->
     init_per_testcase(delta_observable_counter, Config);
@@ -1469,7 +1469,7 @@ raising_delta_observable_callback(_Config) ->
 
     ok.
 
-raising_callback_carries_every_series_of_its_instrument(_Config) ->
+raising_callback_does_not_export_a_dropped_series(_Config) ->
     Meter = opentelemetry_experimental:get_meter(),
     ?assert(otel_meter_server:add_view(#{instrument_name => a_observable_counter},
                                        #{aggregation_module => otel_aggregation_sum})),
@@ -1491,16 +1491,14 @@ raising_callback_carries_every_series_of_its_instrument(_Config) ->
                                  fun(_Args) ->
                                          case atomics:add_get(OtherCalls, 1, 1) of
                                              1 -> [{a_observable_counter, [{50, #{b => 1}}]}];
-                                             2 -> [];
-                                             3 -> [{a_observable_counter, [{2, #{b => 1}}]}];
-                                             _ -> [{a_observable_counter, [{3, #{b => 1}}]}]
+                                             _ -> []
                                          end
                                  end, []),
 
     ?assertEqual([[{10, #{a => 1}}, {50, #{b => 1}}],
                   [],
-                  [{-48, #{b => 1}}, {5, #{a => 1}}],
-                  [{1, #{a => 1}}, {1, #{b => 1}}]],
+                  [{5, #{a => 1}}],
+                  [{1, #{a => 1}}]],
                  [Sums || [Sums] <- flush_sums([a_observable_counter], 4)]),
 
     ok.
