@@ -1,6 +1,7 @@
 -module(otel_aggregation).
 
 -export([maybe_init_aggregate/6,
+         discard/5,
          default_mapping/0,
          default_temporality_mapping/0]).
 
@@ -15,9 +16,12 @@
 
 -type options() :: map().
 
+-type completeness() :: complete | incomplete.
+
 -export_type([t/0,
               key/0,
-              options/0]).
+              options/0,
+              completeness/0]).
 
 %% Returns the aggregation's record as it is seen and updated by
 %% the aggregation module in the metrics table.
@@ -35,11 +39,15 @@
       Attributes :: opentelemetry:attributes_map(),
       DroppedAttributes :: opentelemetry:attributes_map().
 
--callback collect(Table, ExemplarTable, Stream, Generation) -> tuple() when
+%% `incomplete' means a callback feeding the Stream raised during this
+%% collection, so Generation's rows lack its observations: no datapoints
+%% are returned and the rows are left as the next collection needs them.
+-callback collect(Table, ExemplarTable, Stream, Generation, Completeness) -> tuple() when
       Table :: ets:table(),
       ExemplarTable :: ets:table(),
       Stream :: #stream{},
-      Generation :: integer().
+      Generation :: integer(),
+      Completeness :: completeness().
 
 maybe_init_aggregate(Ctx, MetricsTab, ExemplarsTab, Stream=#stream{aggregation_module=AggregationModule,
                                                                    attribute_keys=AttributeKeys},
@@ -55,6 +63,14 @@ maybe_init_aggregate(Ctx, MetricsTab, ExemplarsTab, Stream=#stream{aggregation_m
             _ = ets:insert_new(MetricsTab, Metric),
             AggregationModule:aggregate(Ctx, MetricsTab, ExemplarsTab, Stream, Value, term_to_binary(FilteredAttributes), DroppedAttributes)
     end.
+
+-spec discard(ets:table(), ets:table(), term(), [term()], [term()]) -> ok.
+discard(Tab, ExemplarsTab, ExemplarReservoir, Keys, Keep) ->
+    Kept = maps:from_keys(Keep, true),
+    lists:foreach(fun(Key) ->
+                          _ = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, Key),
+                          maps:is_key(Key, Kept) orelse ets:delete(Tab, Key)
+                  end, Keys).
 
 filter_attributes(undefined, Attributes) ->
     {Attributes, #{}};

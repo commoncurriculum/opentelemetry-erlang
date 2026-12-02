@@ -21,7 +21,7 @@
 
 -export([init/2,
          aggregate/7,
-         collect/4]).
+         collect/5]).
 
 -include_lib("opentelemetry_api_experimental/include/otel_metrics.hrl").
 -include("otel_metrics.hrl").
@@ -32,12 +32,13 @@
 
 %% ignore eqwalizer errors in functions using a lot of matchspecs
 -eqwalizer({nowarn_function, checkpoint/3}).
--eqwalizer({nowarn_function, collect/4}).
+-eqwalizer({nowarn_function, collect/5}).
 -dialyzer({nowarn_function, checkpoint/3}).
 -dialyzer({nowarn_function, aggregate/7}).
--dialyzer({nowarn_function, collect/4}).
+-dialyzer({nowarn_function, collect/5}).
 -dialyzer({nowarn_function, maybe_delete_old_generation/4}).
 -dialyzer({nowarn_function, datapoint/4}).
+-dialyzer({nowarn_function, generation_keys/3}).
 
 -include("otel_view.hrl").
 
@@ -111,7 +112,7 @@ checkpoint(Tab, #stream{name=Name,
 collect(Tab, ExemplarsTab, Stream=#stream{name=Name,
                                           reader=ReaderId,
                                           forget=Forget,
-                                          exemplar_reservoir=ExemplarReservoir}, Generation0) ->
+                                          exemplar_reservoir=ExemplarReservoir}, Generation0, complete) ->
     CollectionStartTime = opentelemetry:timestamp(),
     Generation = case Forget of
                      true ->
@@ -131,7 +132,22 @@ collect(Tab, ExemplarsTab, Stream=#stream{name=Name,
     %% would be nice to do this in the reader so its not duplicated in each aggregator
     maybe_delete_old_generation(Tab, Name, ReaderId, Generation),
 
-    Result.
+    Result;
+collect(Tab, ExemplarsTab, Stream=#stream{name=Name,
+                                          reader=ReaderId,
+                                          forget=true,
+                                          exemplar_reservoir=ExemplarReservoir}, Generation, incomplete) ->
+    otel_aggregation:discard(Tab, ExemplarsTab, ExemplarReservoir, generation_keys(Tab, Stream, Generation), []),
+    maybe_delete_old_generation(Tab, Name, ReaderId, Generation),
+    #gauge{datapoints=[]};
+collect(_Tab, _ExemplarsTab, _Stream, _Generation, incomplete) ->
+    #gauge{datapoints=[]}.
+
+generation_keys(Tab, #stream{name=Name,
+                             reader=ReaderId}, Generation) ->
+    %% eqwalizer:ignore matchspecs mess with the typing
+    ets:select(Tab, [{#last_value_aggregation{key={Name, '_', ReaderId, Generation}, _='_'},
+                      [], [{element, #last_value_aggregation.key, '$_'}]}]).
 
 %%
 

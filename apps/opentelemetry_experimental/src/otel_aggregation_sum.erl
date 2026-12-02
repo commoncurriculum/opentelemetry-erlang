@@ -21,9 +21,7 @@
 
 -export([init/2,
          aggregate/7,
-         collect/4,
-         snapshot_previous/4,
-         restore_previous/3]).
+         collect/5]).
 
 -include("otel_metrics.hrl").
 -include_lib("opentelemetry_api_experimental/include/otel_metrics.hrl").
@@ -38,10 +36,11 @@
 -eqwalizer({nowarn_function, aggregate/7}).
 -dialyzer({nowarn_function, checkpoint/3}).
 -dialyzer({nowarn_function, aggregate/7}).
--dialyzer({nowarn_function, collect/4}).
+-dialyzer({nowarn_function, collect/5}).
 -dialyzer({nowarn_function, maybe_delete_old_generation/4}).
 -dialyzer({nowarn_function, datapoint/7}).
 -dialyzer({nowarn_function, generation_rows/4}).
+-dialyzer({nowarn_function, carry/3}).
 
 init(#stream{name=Name,
              reader=ReaderId,
@@ -199,7 +198,7 @@ collect(Tab, ExemplarsTab, Stream=#stream{name=Name,
                                           temporality=Temporality,
                                           is_monotonic=IsMonotonic,
                                           forget=Forget,
-                                          exemplar_reservoir=ExemplarReservoir}, Generation0) ->
+                                          exemplar_reservoir=ExemplarReservoir}, Generation0, complete) ->
     CollectionStartTime = opentelemetry:timestamp(),
     Generation = case Forget of
                      true ->
@@ -210,9 +209,7 @@ collect(Tab, ExemplarsTab, Stream=#stream{name=Name,
 
     checkpoint(Tab, Stream, Generation),
 
-    %% eqwalizer:ignore matchspecs mess with the typing
-    Select = [{#sum_aggregation{key={Name, '_', ReaderId, Generation}, _='_'}, [], ['$_']}],
-    AttributesAggregation = ets:select(Tab, Select),
+    AttributesAggregation = generation_rows(Tab, Name, ReaderId, Generation),
     Result = #sum{aggregation_temporality=Temporality,
                   is_monotonic=IsMonotonic,
                   datapoints=[datapoint(Tab, ExemplarReservoir, ExemplarsTab, CollectionStartTime, InstrumentTemporality, Temporality, SumAgg) || SumAgg <- AttributesAggregation]},
@@ -220,7 +217,35 @@ collect(Tab, ExemplarsTab, Stream=#stream{name=Name,
     %% would be nice to do this in the reader so its not duplicated in each aggregator
     maybe_delete_old_generation(Tab, Name, ReaderId, Generation),
 
-    Result.
+    Result;
+collect(Tab, ExemplarsTab, #stream{name=Name,
+                                   reader=ReaderId,
+                                   temporality=Temporality,
+                                   is_monotonic=IsMonotonic,
+                                   forget=true,
+                                   exemplar_reservoir=ExemplarReservoir}, Generation, incomplete) ->
+    Partial = [Key || #sum_aggregation{key=Key} <- generation_rows(Tab, Name, ReaderId, Generation)],
+    Baseline = case Temporality of
+                   ?TEMPORALITY_DELTA ->
+                       [carry(Tab, Row, Generation) || Row <- generation_rows(Tab, Name, ReaderId, Generation - 1)];
+                   _ ->
+                       []
+               end,
+    otel_aggregation:discard(Tab, ExemplarsTab, ExemplarReservoir, Partial, Baseline),
+    maybe_delete_old_generation(Tab, Name, ReaderId, Generation),
+    #sum{aggregation_temporality=Temporality,
+         is_monotonic=IsMonotonic,
+         datapoints=[]};
+collect(_Tab, _ExemplarsTab, #stream{temporality=Temporality,
+                                     is_monotonic=IsMonotonic}, _Generation, incomplete) ->
+    #sum{aggregation_temporality=Temporality,
+         is_monotonic=IsMonotonic,
+         datapoints=[]}.
+
+carry(Tab, Row=#sum_aggregation{key={Name, Attributes, ReaderId, _}}, Generation) ->
+    Key = {Name, Attributes, ReaderId, Generation},
+    ets:insert(Tab, Row#sum_aggregation{key=Key}),
+    Key.
 
 %% 0 means it is either cumulative or the first generation with nothing older to delete
 maybe_delete_old_generation(_Tab, _Name, _ReaderId, 0) ->
@@ -234,31 +259,6 @@ maybe_delete_old_generation(Tab, Name, ReaderId, Generation) ->
                [{'<', '$1', {const, Generation}}],
                [true]}],
     ets:select_delete(Tab, Select).
-
-%% For delta streams whose callback raised: Generation's rows lack that
-%% callback's part, so they are dropped and not exported, and the rows of
-%% Generation-1, which collecting Generation deletes, are returned so
-%% restore_previous/3 can put them in Generation for the next delta to subtract.
--spec snapshot_previous(ets:table(), ets:table(), [#stream{}], integer()) -> [t()].
-snapshot_previous(Tab, ExemplarsTab, Streams, Generation) ->
-    lists:append([begin
-                      lists:foreach(fun(#sum_aggregation{key=Key}) ->
-                                            _ = otel_metric_exemplar_reservoir:collect(ExemplarReservoir, ExemplarsTab, Key),
-                                            ets:delete(Tab, Key)
-                                    end, generation_rows(Tab, Name, ReaderId, Generation)),
-                      generation_rows(Tab, Name, ReaderId, Generation - 1)
-                  end || #stream{name=Name,
-                                 reader=ReaderId,
-                                 forget=true,
-                                 temporality=?TEMPORALITY_DELTA,
-                                 exemplar_reservoir=ExemplarReservoir} <- Streams]).
-
-%% after collecting, so checkpointing Generation can't reset the restored rows
--spec restore_previous(ets:table(), [t()], integer()) -> ok.
-restore_previous(Tab, Rows, Generation) ->
-    lists:foreach(fun(Row=#sum_aggregation{key={Name, Attributes, ReaderId, _}}) ->
-                          ets:insert(Tab, Row#sum_aggregation{key={Name, Attributes, ReaderId, Generation}})
-                  end, Rows).
 
 generation_rows(Tab, Name, ReaderId, Generation) ->
     %% eqwalizer:ignore matchspecs mess with the typing
