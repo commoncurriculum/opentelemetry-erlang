@@ -15,8 +15,12 @@ all() ->
      clearing_keeps_the_table_test,
      concurrent_writers_lose_nothing_test,
      every_scope_is_exported_test,
-     span_written_during_export_is_exported_without_more_traffic_test,
-     terminate_waits_for_the_runner_test,
+     span_written_during_an_export_goes_out_in_the_next_export_test,
+     terminate_with_a_runner_mid_drain_exports_everything_test,
+     terminate_lets_the_runner_finish_before_shutting_the_exporter_down_test,
+     slow_runner_does_not_outlast_the_supervisor_shutdown_test,
+     set_exporter_shuts_the_old_exporter_down_after_the_running_export_test,
+     raising_exporter_shutdown_does_not_crash_the_processor_test,
      exporting_runner_timeout_test].
 
 %% verifies that after the runner has to be killed for taking too long
@@ -101,7 +105,7 @@ read_table_until_stopped(Parent, RegName, Failures) ->
         stop ->
             Parent ! {reader_failures, Failures}
     after 0 ->
-            Failures1 = try otel_batch_processor:current_tab_to_list(RegName) of
+            Failures1 = try otel_batch_processor:table_to_list(RegName) of
                             _ -> Failures
                         catch
                             error:badarg -> Failures + 1
@@ -151,11 +155,12 @@ every_scope_is_exported_test(_Config) ->
             ?assertEqual(30, Count)
     end.
 
-span_written_during_export_is_exported_without_more_traffic_test(_Config) ->
+span_written_during_an_export_goes_out_in_the_next_export_test(_Config) ->
+    Finished = counters:new(1, []),
     {ok, _Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
                                            #{name => test_processor_quiet,
                                              resource => otel_resource:create([]),
-                                             exporter => {?MODULE, {gate, self()}},
+                                             exporter => {?MODULE, {gate, self(), Finished}},
                                              scheduled_delay_ms => 1}),
     true = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
     receive
@@ -169,7 +174,7 @@ span_written_during_export_is_exported_without_more_traffic_test(_Config) ->
             ?assertEqual(1, Count)
     end.
 
-terminate_waits_for_the_runner_test(_Config) ->
+terminate_with_a_runner_mid_drain_exports_everything_test(_Config) ->
     Exported = counters:new(1, [write_concurrency]),
     ok = logger:add_handler(?FUNCTION_NAME, ?MODULE, #{level => error, config => #{pid => self()}}),
     {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
@@ -183,7 +188,6 @@ terminate_waits_for_the_runner_test(_Config) ->
     true = unlink(Pid),
     ok = gen_statem:stop(RegName, shutdown, infinity),
     ok = logger:remove_handler(?FUNCTION_NAME),
-
     Logged = receive
                  {logged, Event} -> Event
              after 0 ->
@@ -191,15 +195,91 @@ terminate_waits_for_the_runner_test(_Config) ->
              end,
     ?assertEqual({100000, none}, {counters:get(Exported, 1), Logged}).
 
+terminate_lets_the_runner_finish_before_shutting_the_exporter_down_test(_Config) ->
+    Finished = counters:new(1, []),
+    {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                           #{name => test_processor_terminate_waits,
+                                             resource => otel_resource:create([]),
+                                             exporter => {?MODULE, {gate, self(), Finished}},
+                                             scheduled_delay_ms => timer:minutes(10)}),
+    _ = insert_spans(RegName, scope(1), 100, #{}),
+    otel_batch_processor:force_flush(#{reg_name => RegName}),
+    Runner = receive {exporting, R, 100} -> R end,
+    _ = insert_spans(RegName, scope(1), 100, #{}),
+    true = unlink(Pid),
+    Self = self(),
+    spawn_link(fun() -> Self ! {stopped, gen_statem:stop(RegName, shutdown, infinity)} end),
+    receive {exporting, Terminate, 100} -> Terminate ! continue end,
+    Runner ! continue,
+    receive {stopped, ok} -> ok end,
+    receive
+        {exporter_shutdown, FinishedExports} ->
+            ?assertEqual(2, FinishedExports)
+    end.
+
+slow_runner_does_not_outlast_the_supervisor_shutdown_test(_Config) ->
+    Exported = counters:new(2, []),
+    {ok, Sup} = otel_span_processor_sup:start_link(test_span_processor_sup),
+    true = unlink(Sup),
+    {ok, Pid, #{reg_name := RegName}} = supervisor:start_child(
+                                          Sup, [otel_batch_processor,
+                                                #{name => test_processor_supervised,
+                                                  resource => otel_resource:create([]),
+                                                  exporter => {?MODULE, {stuck_first, Exported, self()}},
+                                                  scheduled_delay_ms => timer:minutes(10)}]),
+    _ = insert_spans(RegName, scope(1), 100, #{}),
+    otel_batch_processor:force_flush(#{reg_name => RegName}),
+    receive stuck -> ok end,
+    _ = insert_spans(RegName, scope(1), 100, #{}),
+    Mon = erlang:monitor(process, Pid),
+    exit(Sup, shutdown),
+    {Reason, Late} = receive
+                         drained ->
+                             Inserted = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
+                             receive {'DOWN', Mon, process, Pid, R} -> {R, Inserted} end;
+                         {'DOWN', Mon, process, Pid, R} ->
+                             {R, not_drained}
+                     end,
+    ?assertEqual({shutdown, 100, dropped}, {Reason, counters:get(Exported, 1), Late}).
+
+set_exporter_shuts_the_old_exporter_down_after_the_running_export_test(_Config) ->
+    Finished = counters:new(1, []),
+    {ok, _Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                           #{name => test_processor_retire,
+                                             resource => otel_resource:create([]),
+                                             exporter => {?MODULE, {gate, self(), Finished}},
+                                             scheduled_delay_ms => timer:minutes(10)}),
+    true = otel_batch_processor:on_end(generate_span(), #{reg_name => RegName}),
+    otel_batch_processor:force_flush(#{reg_name => RegName}),
+    Runner = receive {exporting, R, 1} -> R end,
+    ok = otel_batch_processor:set_exporter(test_processor_retire, ?MODULE, []),
+    ShutDown = receive
+                   {exporter_shutdown, Early} -> {while_exporting, Early}
+               after 0 ->
+                   Runner ! continue,
+                   receive {exporter_shutdown, Late} -> {after_export, Late} end
+               end,
+    ?assertEqual({after_export, 1}, ShutDown).
+
+raising_exporter_shutdown_does_not_crash_the_processor_test(_Config) ->
+    {ok, Pid, #{reg_name := RegName}} = otel_batch_processor:start_link(
+                                          #{name => test_processor_raising_shutdown,
+                                            resource => otel_resource:create([]),
+                                            exporter => {?MODULE, raise_on_shutdown},
+                                            scheduled_delay_ms => timer:minutes(10)}),
+    true = unlink(Pid),
+    Result = catch otel_batch_processor:set_exporter(test_processor_raising_shutdown, ?MODULE, []),
+    ?assertEqual({ok, true, true},
+                 {Result, is_process_alive(Pid),
+                  otel_batch_processor:on_end(generate_span(), #{reg_name => RegName})}).
+
 insert_spans(_RegName, _Scope, 0, Counts) ->
     Counts;
 insert_spans(RegName, Scope, N, Counts) ->
     Result = otel_batch_processor:on_end(generate_span(Scope), #{reg_name => RegName}),
     insert_spans(RegName, Scope, N - 1, maps:update_with(Result, fun(C) -> C + 1 end, 1, Counts)).
 
-
 scope(N) ->
-
     #instrumentation_scope{name = integer_to_binary(N)}.
 
 exporting_runner_timeout_test(_Config) ->
@@ -238,10 +318,22 @@ export(Tab, _Resource, {count, Exported}) ->
 export(Tab, _Resource, {notify, Pid}) ->
     Pid ! {exported, traverse_count(Tab)},
     success;
-export(Tab, _Resource, {gate, Pid}) ->
+export(Tab, _Resource, {gate, Pid, Finished}) ->
     Pid ! {exporting, self(), traverse_count(Tab)},
     receive
         continue ->
+            counters:add(Finished, 1, 1),
+            success
+    end;
+export(Tab, _Resource, {stuck_first, Exported, Pid}) ->
+    case counters:get(Exported, 2) of
+        0 ->
+            counters:add(Exported, 2, 1),
+            Pid ! stuck,
+            receive never -> success end;
+        _ ->
+            counters:add(Exported, 1, traverse_count(Tab)),
+            Pid ! drained,
             success
     end;
 export(_Tab, _Resource, hang) ->
@@ -249,6 +341,11 @@ export(_Tab, _Resource, hang) ->
 export(_Tab, _Resource, _) ->
     success.
 
+shutdown({gate, Pid, Finished}) ->
+    Pid ! {exporter_shutdown, counters:get(Finished, 1)},
+    ok;
+shutdown(raise_on_shutdown) ->
+    error(raised_on_shutdown);
 shutdown(_) ->
     ok.
 

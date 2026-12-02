@@ -64,14 +64,13 @@
 -record(data, {exporter             :: {module(), term()} | undefined,
                exporter_config      :: {module(), term()} | undefined | none,
                resource             :: otel_resource:t() | undefined,
-               runner_pid           :: pid() | undefined,
+               runner               :: {pid(), integer()} | undefined,
+               retired_exporters=[] :: [{module(), term()}],
                max_queue_size       :: integer() | infinity,
                exporting_timeout_ms :: integer(),
                check_table_size_ms  :: integer() | infinity,
                scheduled_delay_ms   :: integer(),
                reg_name             :: atom()}).
-
--define(TABLE(RegName), RegName).
 
 -define(DEFAULT_MAX_QUEUE_SIZE, 2048).
 -define(DEFAULT_SCHEDULED_DELAY_MS, timer:seconds(5)).
@@ -81,9 +80,9 @@
 -define(ENABLED_KEY(RegName), {?MODULE, enabled_key, RegName}).
 
 -ifdef(TEST).
--export([current_tab_to_list/1]).
-current_tab_to_list(RegName) ->
-    ets:tab2list(?TABLE(RegName)).
+-export([table_to_list/1]).
+table_to_list(RegName) ->
+    ets:tab2list(RegName).
 -endif.
 
 %% require a unique name to distinguish multiple batch processors while
@@ -151,7 +150,7 @@ init([Args=#{reg_name := RegName}]) ->
                end,
     %% Resource = otel_tracer_provider:resource(),
 
-    _ = new_export_table(?TABLE(RegName)),
+    _ = new_export_table(RegName),
 
     %% only enable export table if there is going to be an exporter
     case maps:get(exporter, Args, none) of
@@ -222,9 +221,9 @@ exporting(enter, _OldState, Data=#data{exporting_timeout_ms=ExportingTimeout,
         ok ->
             %% in an `enter' handler we can't return a `next_state' or `next_event'
             %% so we rely on a timeout to trigger the transition to `idle'
-            {keep_state, Data#data{runner_pid=undefined}, [{state_timeout, 0, empty_table}]};
+            {keep_state, Data#data{runner=undefined}, [{state_timeout, 0, empty_table}]};
         {ok, RunnerPid} ->
-            {keep_state, Data#data{runner_pid=RunnerPid},
+            {keep_state, Data#data{runner={RunnerPid, erlang:monotonic_time(millisecond) + ExportingTimeout}},
              [{state_timeout, ExportingTimeout, exporting_timeout},
               {{timeout, export_spans}, SendInterval, export_spans}]}
     end;
@@ -238,13 +237,13 @@ exporting(state_timeout, empty_table, Data) ->
 
 exporting(state_timeout, exporting_timeout, Data) ->
     {next_state, idle, kill_runner(Data)};
-%% important to verify runner_pid and FromPid are the same in case it was sent
+%% important to verify the runner and FromPid are the same in case it was sent
 %% after kill_runner was called but before it had done the unlink
-exporting(info, {'EXIT', FromPid, _}, Data=#data{runner_pid=FromPid}) ->
+exporting(info, {'EXIT', FromPid, _}, Data=#data{runner={FromPid, _}}) ->
     complete_exporting(Data);
-%% important to verify runner_pid and FromPid are the same in case it was sent
+%% important to verify the runner and FromPid are the same in case it was sent
 %% after kill_runner was called but before it had done the unlink
-exporting(info, {completed, FromPid}, Data=#data{runner_pid=FromPid}) ->
+exporting(info, {completed, FromPid}, Data=#data{runner={FromPid, _}}) ->
     complete_exporting(Data);
 exporting(EventType, Event, Data) ->
     handle_event_(exporting, EventType, Event, Data).
@@ -265,7 +264,7 @@ handle_event_(_State, {timeout, check_table_size}, check_table_size, #data{expor
 handle_event_(_State, {timeout, check_table_size}, check_table_size, #data{max_queue_size=MaxQueueSize,
                                                                            check_table_size_ms=CheckInterval,
                                                                            reg_name=RegName}) ->
-    case ets:info(?TABLE(RegName), size) of
+    case ets:info(RegName, size) of
         M when M >= MaxQueueSize ->
             disable(RegName);
         _ ->
@@ -274,14 +273,12 @@ handle_event_(_State, {timeout, check_table_size}, check_table_size, #data{max_q
     {keep_state_and_data, [{{timeout, check_table_size}, CheckInterval, check_table_size}]};
 handle_event_(_, {call, From}, {set_exporter, ExporterConfig}, Data=#data{exporter=OldExporter,
                                                                           reg_name=RegName}) ->
-    otel_exporter:shutdown(OldExporter),
-
     %% enable immediately or else spans will be dropped for a period even after this call returns
     enable(RegName),
 
-    {keep_state, Data#data{exporter=undefined,
-                           exporter_config=ExporterConfig}, [{reply, From, ok},
-                                                             {next_event, internal, init_exporter}]};
+    {keep_state, retire_exporter(OldExporter, Data#data{exporter=undefined,
+                                                        exporter_config=ExporterConfig}),
+     [{reply, From, ok}, {next_event, internal, init_exporter}]};
 handle_event_(_, internal, init_exporter, Data=#data{exporter=undefined,
                                                      exporter_config=ExporterConfig,
                                                      reg_name=RegName}) ->
@@ -294,10 +291,14 @@ handle_event_(_, _, _, _) ->
 terminate(_Reason, _State, Data=#data{exporter=Exporter,
                                       resource=Resource,
                                       reg_name=RegName}) ->
-    stop_runner(Data),
+    %% the supervisor kills this process once its shutdown time is up, so
+    %% the runner gets at most half of it and the rest is left for the exporter
+    ShutdownDeadline = erlang:monotonic_time(millisecond) + otel_span_processor_sup:shutdown_ms() div 2,
+    disable(RegName),
 
     %% `export' is used to perform a blocking export
-    _ = export(Exporter, Resource, take_batch(?TABLE(RegName))),
+    _ = export(Exporter, Resource, take_batch(RegName)),
+    _ = stop_runner(Data, ShutdownDeadline),
 
     %% Synchronously shut the exporter down before this gen_statem exits.
     %% Linked transport resources (e.g. grpcbox channels) clean up via
@@ -305,9 +306,7 @@ terminate(_Reason, _State, Data=#data{exporter=Exporter,
     %% terminations race with the shutdown of the `grpcbox' application
     %% itself and crash with "the table identifier does not refer to an
     %% existing ETS table". See open-telemetry/opentelemetry-erlang#868.
-    _ = otel_exporter:shutdown(Exporter),
-
-    ok.
+    shutdown_exporter(Exporter).
 
 %%
 
@@ -325,7 +324,7 @@ init_exporter(RegName, ExporterConfig) ->
 
 clear_table_and_disable(RegName) ->
     disable(RegName),
-    ets:delete_all_objects(?TABLE(RegName)).
+    ets:delete_all_objects(RegName).
 
 enable(RegName)->
     persistent_term:put(?ENABLED_KEY(RegName), true).
@@ -340,7 +339,7 @@ do_insert(RegName, Span) ->
     try
         case is_enabled(RegName) of
             true ->
-                ets:insert(?TABLE(RegName), Span);
+                ets:insert(RegName, Span);
             _ ->
                 dropped
         end
@@ -352,27 +351,48 @@ do_insert(RegName, Span) ->
     end.
 
 complete_exporting(Data) ->
-    {next_state, idle, Data#data{runner_pid=undefined}}.
+    {next_state, idle, runner_stopped(Data)}.
 
-stop_runner(#data{runner_pid=undefined}) ->
-    ok;
-stop_runner(Data=#data{runner_pid=RunnerPid,
-                       exporting_timeout_ms=ExportingTimeout}) ->
+stop_runner(Data=#data{runner=undefined}, _ShutdownDeadline) ->
+    Data;
+stop_runner(Data=#data{runner={RunnerPid, RunnerDeadline}}, ShutdownDeadline) ->
+    Wait = max(0, min(RunnerDeadline, ShutdownDeadline) - erlang:monotonic_time(millisecond)),
     receive
         {'EXIT', RunnerPid, _} ->
-            ok
-    after ExportingTimeout ->
+            runner_stopped(Data)
+    after Wait ->
             kill_runner(Data)
     end.
 
-kill_runner(Data=#data{runner_pid=RunnerPid}) when RunnerPid =/= undefined ->
+kill_runner(Data=#data{runner={RunnerPid, _}}) ->
     Mon = erlang:monitor(process, RunnerPid),
     erlang:unlink(RunnerPid),
     erlang:exit(RunnerPid, kill),
     receive
         {'DOWN', Mon, process, RunnerPid, _} ->
-            Data#data{runner_pid=undefined}
+            runner_stopped(Data)
     end.
+
+runner_stopped(Data=#data{retired_exporters=RetiredExporters}) ->
+    lists:foreach(fun shutdown_exporter/1, RetiredExporters),
+    Data#data{runner=undefined,
+              retired_exporters=[]}.
+
+%% a running export still uses the old exporter, so it is shut down after the runner stops
+retire_exporter(Exporter, Data=#data{runner=undefined}) ->
+    shutdown_exporter(Exporter),
+    Data;
+retire_exporter(Exporter, Data=#data{retired_exporters=RetiredExporters}) ->
+    Data#data{retired_exporters=[Exporter | RetiredExporters]}.
+
+shutdown_exporter(Exporter) ->
+    try
+        otel_exporter:shutdown(Exporter)
+    catch
+        Kind:Reason ->
+            ?LOG_WARNING("span exporter failed to shut down: ~tp:~tp", [Kind, Reason])
+    end,
+    ok.
 
 new_export_table(Name) ->
      ets:new(Name, [public,
@@ -388,8 +408,7 @@ new_export_table(Name) ->
 export_spans(#data{exporter=Exporter,
                    resource=Resource,
                    reg_name=RegName}) ->
-    Table = ?TABLE(RegName),
-    case ets:info(Table, size) of
+    case ets:info(RegName, size) of
         0 ->
             %% nothing to do if the table is empty
             ok;
@@ -398,7 +417,7 @@ export_spans(#data{exporter=Exporter,
             enable(RegName),
 
             Self = self(),
-            RunnerPid = erlang:spawn_link(fun() -> send_spans(Self, Resource, Exporter, Table) end),
+            RunnerPid = erlang:spawn_link(fun() -> send_spans(Self, Resource, Exporter, RegName) end),
             {ok, RunnerPid}
     end.
 
