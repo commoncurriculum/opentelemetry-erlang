@@ -19,11 +19,15 @@
 
 -behaviour(supervisor).
 
--export([start_link/1]).
+-export([start_link/1,
+         shutdown_ms/0]).
 
 -export([init/1]).
 
 -define(SERVER, ?MODULE).
+
+shutdown_ms() ->
+    5000.
 
 start_link(RegName) ->
     supervisor:start_link({local, RegName}, ?MODULE, []).
@@ -34,6 +38,6 @@ init([]) ->
                  period => 5},
     ChildSpecs = [#{id => otel_span_processor,
                     start => {otel_span_processor, start_link, []},
-                    shutdown => 5000}],
+                    shutdown => shutdown_ms()}],
 
     {ok, {SupFlags, ChildSpecs}}.

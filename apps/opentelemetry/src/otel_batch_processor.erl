@@ -26,7 +26,7 @@
 %% <li>`scheduled_delay_ms': how often to trigger running the exporters.</li>
 %% </ul>
 %%
-%% The size limit of the current table where finished spans are stored can
+%% The size limit of the table where finished spans are stored can
 %% be configured with the `max_queue_size' option.
 %% @end
 %%%-----------------------------------------------------------------------
@@ -64,35 +64,24 @@
 -record(data, {exporter             :: {module(), term()} | undefined,
                exporter_config      :: {module(), term()} | undefined | none,
                resource             :: otel_resource:t() | undefined,
-               handed_off_table     :: atom() | undefined,
-               runner_pid           :: pid() | undefined,
+               runner               :: {pid(), integer() | infinity} | undefined,
                max_queue_size       :: integer() | infinity,
-               exporting_timeout_ms :: integer(),
+               exporting_timeout_ms :: integer() | infinity,
                check_table_size_ms  :: integer() | infinity,
                scheduled_delay_ms   :: integer(),
-               table_1              :: atom(),
-               table_2              :: atom(),
                reg_name             :: atom()}).
-
--define(CURRENT_TABLES_KEY(Name), {?MODULE, current_table, Name}).
-
-%% create unique table names to support multiple batch processors at once
--define(TABLE_NAME(TN), lists:concat([TN, "_", erlang:pid_to_list(self())])).
--define(TABLE_1, ?REG_NAME(?TABLE_NAME(otel_export_table1))).
--define(TABLE_2, ?REG_NAME(?TABLE_NAME(otel_export_table2))).
--define(CURRENT_TABLE(RegName), persistent_term:get(?CURRENT_TABLES_KEY(RegName))).
 
 -define(DEFAULT_MAX_QUEUE_SIZE, 2048).
 -define(DEFAULT_SCHEDULED_DELAY_MS, timer:seconds(5)).
 -define(DEFAULT_EXPORTER_TIMEOUT_MS, timer:seconds(30)).
 -define(DEFAULT_CHECK_TABLE_SIZE_MS, timer:seconds(1)).
 
--define(ENABLED_KEY(RegName), {?MODULE, enabled_key, RegName}).
+-define(GATE_KEY(RegName), {?MODULE, gate, RegName}).
 
 -ifdef(TEST).
--export([current_tab_to_list/1]).
-current_tab_to_list(RegName) ->
-    ets:tab2list(?CURRENT_TABLE(RegName)).
+-export([table_to_list/1]).
+table_to_list(RegName) ->
+    ets:tab2list(RegName).
 -endif.
 
 %% require a unique name to distinguish multiple batch processors while
@@ -129,7 +118,7 @@ on_start(_Ctx, Span, _) ->
 
 %% @private
 -spec on_end(opentelemetry:span(), otel_span_processor:processor_config())
-            -> true | dropped | {error, invalid_span} | {error, no_export_buffer}.
+            -> true | dropped | {error, invalid_span} | {error, no_batch_span_processor} | {error, other}.
 on_end(#span{trace_flags=TraceFlags}, _) when not(?IS_SAMPLED(TraceFlags)) ->
     dropped;
 on_end(Span=#span{}, #{reg_name := RegName}) ->
@@ -160,12 +149,9 @@ init([Args=#{reg_name := RegName}]) ->
                end,
     %% Resource = otel_tracer_provider:resource(),
 
-    Table1 = ?TABLE_1,
-    Table2 = ?TABLE_2,
-
-    _Tid1 = new_export_table(Table1),
-    _Tid2 = new_export_table(Table2),
-    persistent_term:put(?CURRENT_TABLES_KEY(RegName), Table1),
+    _ = new_export_table(RegName),
+    persistent_term:put(?GATE_KEY(RegName), {atomics:new(1, []),
+                                             ets:new(otel_batch_processor_writers, [public, {write_concurrency, true}])}),
 
     %% only enable export table if there is going to be an exporter
     case maps:get(exporter, Args, none) of
@@ -178,13 +164,10 @@ init([Args=#{reg_name := RegName}]) ->
     {ok, idle, #data{exporter=undefined,
                      exporter_config=ExporterConfig,
                      resource = Resource,
-                     handed_off_table=undefined,
                      max_queue_size=SizeLimit,
                      exporting_timeout_ms=ExportingTimeout,
                      check_table_size_ms=CheckTableSize,
                      scheduled_delay_ms=ScheduledDelay,
-                     table_1=Table1,
-                     table_2=Table2,
                      reg_name=RegName}}.
 
 %% @private
@@ -239,10 +222,9 @@ exporting(enter, _OldState, Data=#data{exporting_timeout_ms=ExportingTimeout,
         ok ->
             %% in an `enter' handler we can't return a `next_state' or `next_event'
             %% so we rely on a timeout to trigger the transition to `idle'
-            {keep_state, Data#data{runner_pid=undefined}, [{state_timeout, 0, empty_table}]};
-        {OldTableName, RunnerPid} ->
-            {keep_state, Data#data{runner_pid=RunnerPid,
-                                   handed_off_table=OldTableName},
+            {keep_state, Data#data{runner=undefined}, [{state_timeout, 0, empty_table}]};
+        {ok, RunnerPid} ->
+            {keep_state, Data#data{runner={RunnerPid, deadline(ExportingTimeout)}},
              [{state_timeout, ExportingTimeout, exporting_timeout},
               {{timeout, export_spans}, SendInterval, export_spans}]}
     end;
@@ -254,20 +236,15 @@ exporting(state_timeout, no_exporter, Data) ->
 exporting(state_timeout, empty_table, Data) ->
     {next_state, idle, Data};
 
-exporting(state_timeout, exporting_timeout, Data=#data{handed_off_table=ExportingTable}) ->
-    %% kill current exporting process because it is taking too long
-    %% which deletes the exporting table, so create a new one and
-    %% repeat the state to force another span exporting immediately
-    Data1 = kill_runner(Data),
-    new_export_table(ExportingTable),
-    {next_state, idle, Data1};
-%% important to verify runner_pid and FromPid are the same in case it was sent
+exporting(state_timeout, exporting_timeout, Data) ->
+    {next_state, idle, kill_runner(Data)};
+%% important to verify the runner and FromPid are the same in case it was sent
 %% after kill_runner was called but before it had done the unlink
-exporting(info, {'EXIT', FromPid, _}, Data=#data{runner_pid=FromPid}) ->
+exporting(info, {'EXIT', FromPid, _}, Data=#data{runner={FromPid, _}}) ->
     complete_exporting(Data);
-%% important to verify runner_pid and FromPid are the same in case it was sent
+%% important to verify the runner and FromPid are the same in case it was sent
 %% after kill_runner was called but before it had done the unlink
-exporting(info, {completed, FromPid}, Data=#data{runner_pid=FromPid}) ->
+exporting(info, {completed, FromPid}, Data=#data{runner={FromPid, _}}) ->
     complete_exporting(Data);
 exporting(EventType, Event, Data) ->
     handle_event_(exporting, EventType, Event, Data).
@@ -288,23 +265,27 @@ handle_event_(_State, {timeout, check_table_size}, check_table_size, #data{expor
 handle_event_(_State, {timeout, check_table_size}, check_table_size, #data{max_queue_size=MaxQueueSize,
                                                                            check_table_size_ms=CheckInterval,
                                                                            reg_name=RegName}) ->
-    case ets:info(?CURRENT_TABLE(RegName), size) of
+    case ets:info(RegName, size) of
         M when M >= MaxQueueSize ->
             disable(RegName);
         _ ->
             enable(RegName)
     end,
     {keep_state_and_data, [{{timeout, check_table_size}, CheckInterval, check_table_size}]};
-handle_event_(_, {call, From}, {set_exporter, ExporterConfig}, Data=#data{exporter=OldExporter,
-                                                                          reg_name=RegName}) ->
-    otel_exporter:shutdown(OldExporter),
+%% the running export still uses the old exporter, and the OTLP gRPC exporter names its
+%% channel after this process, so a new one cannot start until the old one is shut down
+handle_event_(exporting, {call, _From}, {set_exporter, _ExporterConfig}, _Data) ->
+    {keep_state_and_data, [postpone]};
+handle_event_(idle, {call, From}, {set_exporter, ExporterConfig}, Data=#data{exporter=OldExporter,
+                                                                             reg_name=RegName}) ->
+    shutdown_exporter(OldExporter),
 
     %% enable immediately or else spans will be dropped for a period even after this call returns
     enable(RegName),
 
     {keep_state, Data#data{exporter=undefined,
-                           exporter_config=ExporterConfig}, [{reply, From, ok},
-                                                             {next_event, internal, init_exporter}]};
+                           exporter_config=ExporterConfig},
+     [{reply, From, ok}, {next_event, internal, init_exporter}]};
 handle_event_(_, internal, init_exporter, Data=#data{exporter=undefined,
                                                      exporter_config=ExporterConfig,
                                                      reg_name=RegName}) ->
@@ -314,13 +295,19 @@ handle_event_(_, _, _, _) ->
     keep_state_and_data.
 
 %% @private
-terminate(_Reason, _State, #data{exporter=Exporter,
-                                 resource=Resource,
-                                 reg_name=RegName}) ->
-    CurrentTable = ?CURRENT_TABLE(RegName),
+terminate(_Reason, _State, Data=#data{exporter=Exporter,
+                                      resource=Resource,
+                                      reg_name=RegName}) ->
+    %% the supervisor kills this process once its shutdown time is up, so waiting for
+    %% writers and the runner takes at most half of it; the final export is bounded
+    %% only by the exporter's own timeout
+    WaitDeadline = erlang:monotonic_time(millisecond) + otel_span_processor_sup:shutdown_ms() div 2,
+    disable(RegName),
+    await_writers(RegName, WaitDeadline),
 
     %% `export' is used to perform a blocking export
-    _ = export(Exporter, Resource, CurrentTable),
+    _ = export(Exporter, Resource, take_batch(RegName)),
+    _ = stop_runner(Data, WaitDeadline),
 
     %% Synchronously shut the exporter down before this gen_statem exits.
     %% Linked transport resources (e.g. grpcbox channels) clean up via
@@ -328,9 +315,7 @@ terminate(_Reason, _State, #data{exporter=Exporter,
     %% terminations race with the shutdown of the `grpcbox' application
     %% itself and crash with "the table identifier does not refer to an
     %% existing ETS table". See open-telemetry/opentelemetry-erlang#868.
-    _ = otel_exporter:shutdown(Exporter),
-
-    ok.
+    shutdown_exporter(Exporter).
 
 %%
 
@@ -341,31 +326,53 @@ init_exporter(RegName, ExporterConfig) ->
             Exporter;
         _ ->
             %% exporter is undefined/none
-            %% disable the insertion of new spans and delete the current table
+            %% disable the insertion of new spans and empty the table
             clear_table_and_disable(RegName),
             undefined
     end.
 
 clear_table_and_disable(RegName) ->
     disable(RegName),
-    ets:delete(?CURRENT_TABLE(RegName)),
-    new_export_table(?CURRENT_TABLE(RegName)).
+    ets:delete_all_objects(RegName).
 
 enable(RegName)->
-    persistent_term:put(?ENABLED_KEY(RegName), true).
+    {Enabled, _Writers} = persistent_term:get(?GATE_KEY(RegName)),
+    atomics:put(Enabled, 1, 1).
 
 disable(RegName) ->
-    persistent_term:put(?ENABLED_KEY(RegName), false).
+    {Enabled, _Writers} = persistent_term:get(?GATE_KEY(RegName)),
+    _ = atomics:exchange(Enabled, 1, 0),
+    ok.
 
-is_enabled(RegName) ->
-    persistent_term:get(?ENABLED_KEY(RegName), true).
+%% a writer that saw inserts enabled may not have inserted yet; a writer that
+%% was killed before it could deregister is dead, so it does not hold this up
+await_writers(RegName, Deadline) ->
+    {_Enabled, Writers} = persistent_term:get(?GATE_KEY(RegName)),
+    case lists:any(fun({Writer}) -> is_process_alive(Writer) end, ets:tab2list(Writers))
+        andalso until(Deadline) > 0 of
+        true ->
+            timer:sleep(1),
+            await_writers(RegName, Deadline);
+        false ->
+            ok
+    end.
 
 do_insert(RegName, Span) ->
     try
-        case is_enabled(RegName) of
+        {Enabled, Writers} = persistent_term:get(?GATE_KEY(RegName)),
+        case register_writer(Writers) of
             true ->
-                ets:insert(?CURRENT_TABLE(RegName), Span);
-            _ ->
+                try
+                    %% read-modify-writes order this read after the registration, as
+                    %% the exchange in disable/1 orders terminate's read of the writers
+                    case atomics:add_get(Enabled, 1, 0) of
+                        1 -> ets:insert(RegName, Span);
+                        0 -> dropped
+                    end
+                after
+                    deregister_writer(Writers)
+                end;
+            false ->
                 dropped
         end
     catch
@@ -375,25 +382,61 @@ do_insert(RegName, Span) ->
             {error, other}
     end.
 
-complete_exporting(Data=#data{handed_off_table=ExportingTable})
-  when ExportingTable =/= undefined ->
-    new_export_table(ExportingTable),
-    {next_state, idle, Data#data{runner_pid=undefined,
-                                 handed_off_table=undefined}};
-complete_exporting(Data) ->
-    {next_state, idle, Data#data{runner_pid=undefined,
-                                 handed_off_table=undefined}}.
+%% the writers table is gone once the processor has stopped
+register_writer(Writers) ->
+    try
+        ets:insert(Writers, {self()})
+    catch
+        error:badarg -> false
+    end.
 
-kill_runner(Data=#data{runner_pid=RunnerPid}) when RunnerPid =/= undefined ->
+deregister_writer(Writers) ->
+    try
+        ets:delete(Writers, self())
+    catch
+        error:badarg -> true
+    end.
+
+complete_exporting(Data) ->
+    {next_state, idle, Data#data{runner=undefined}}.
+
+stop_runner(Data=#data{runner=undefined}, _Deadline) ->
+    Data;
+stop_runner(Data=#data{runner={RunnerPid, RunnerDeadline}}, Deadline) ->
+    receive
+        {'EXIT', RunnerPid, _} ->
+            Data#data{runner=undefined}
+    after until(min(RunnerDeadline, Deadline)) ->
+            kill_runner(Data)
+    end.
+
+kill_runner(Data=#data{runner={RunnerPid, _}}) ->
     Mon = erlang:monitor(process, RunnerPid),
     erlang:unlink(RunnerPid),
     erlang:exit(RunnerPid, kill),
-    %% Wait for the runner process termination to be sure that
-    %% the export table is destroyed and can be safely recreated
     receive
         {'DOWN', Mon, process, RunnerPid, _} ->
-            Data#data{runner_pid=undefined, handed_off_table=undefined}
+            Data#data{runner=undefined}
     end.
+
+deadline(infinity) ->
+    infinity;
+deadline(Timeout) ->
+    erlang:monotonic_time(millisecond) + Timeout.
+
+until(infinity) ->
+    infinity;
+until(Deadline) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).
+
+shutdown_exporter(Exporter) ->
+    try
+        otel_exporter:shutdown(Exporter)
+    catch
+        Kind:Reason ->
+            ?LOG_WARNING("span exporter failed to shut down: ~tp:~tp", [Kind, Reason])
+    end,
+    ok.
 
 new_export_table(Name) ->
      ets:new(Name, [public,
@@ -408,40 +451,45 @@ new_export_table(Name) ->
 
 export_spans(#data{exporter=Exporter,
                    resource=Resource,
-                   table_1=Table1,
-                   table_2=Table2,
                    reg_name=RegName}) ->
-    CurrentTable = ?CURRENT_TABLE(RegName),
-    case ets:info(CurrentTable, size) of
+    case ets:info(RegName, size) of
         0 ->
             %% nothing to do if the table is empty
             ok;
         _ ->
-            NewCurrentTable = case CurrentTable of
-                                  Table1 ->
-                                      Table2;
-                                  Table2 ->
-                                      Table1
-                              end,
-
-            %% an atom is a single word so this does not trigger a global GC
-            persistent_term:put(?CURRENT_TABLES_KEY(RegName), NewCurrentTable),
-            %% set the table to accept inserts
+            %% drained here so a size check cannot see the old size after inserts are enabled
+            Batch = take_batch(RegName),
             enable(RegName),
 
             Self = self(),
             RunnerPid = erlang:spawn_link(fun() -> send_spans(Self, Resource, Exporter) end),
-            ets:give_away(CurrentTable, RunnerPid, export),
-            {CurrentTable, RunnerPid}
+            ets:give_away(Batch, RunnerPid, export),
+            {ok, RunnerPid}
     end.
 
 send_spans(FromPid, Resource, Exporter) ->
     receive
-        {'ETS-TRANSFER', Table, FromPid, export} ->
-            export(Exporter, Resource, Table),
-            ets:delete(Table),
+        {'ETS-TRANSFER', Batch, FromPid, export} ->
+            export(Exporter, Resource, Batch),
             completed(FromPid)
     end.
+
+%% takes each scope present when the drain starts once, so sustained writes
+%% cannot keep it going; spans inserted meanwhile wait for the next export
+take_batch(Table) ->
+    Batch = ets:new(otel_export_batch, [duplicate_bag, {keypos, #span.instrumentation_scope}]),
+    ets:safe_fixtable(Table, true),
+    InstrumentationScopes = instrumentation_scopes(Table, ets:first(Table), []),
+    ets:safe_fixtable(Table, false),
+    lists:foreach(fun(InstrumentationScope) ->
+                          ets:insert(Batch, ets:take(Table, InstrumentationScope))
+                  end, InstrumentationScopes),
+    Batch.
+
+instrumentation_scopes(_Table, '$end_of_table', Acc) ->
+    Acc;
+instrumentation_scopes(Table, InstrumentationScope, Acc) ->
+    instrumentation_scopes(Table, ets:next(Table, InstrumentationScope), [InstrumentationScope | Acc]).
 
 completed(FromPid) ->
     FromPid ! {completed, self()}.

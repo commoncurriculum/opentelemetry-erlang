@@ -145,7 +145,8 @@ init(Opts) ->
                     %% `ignore' should never happen and means something is wrong
                     ?LOG_WARNING("unable to start grpc channel for exporting and falling back "
                                  "to http_protobuf protocol. reason=~p", [ErrorOrIgnore]),
-                    {ok, State#{endpoints => Endpoints,
+                    {ok, State#{httpc_profile => start_httpc(Opts),
+                                endpoints => Endpoints,
                                 headers => Headers,
                                 compression => Compression,
                                 protocol => http_protobuf}}
