@@ -40,7 +40,7 @@ all() ->
      {group, otel_batch_processor}].
 
 all_cases() ->
-    [with_span, macros, child_spans, disabled_sdk,
+    [with_span, macros, child_spans, task_spans_parent_on_caller, disabled_sdk,
      update_span_data, tracer_instrumentation_scope, tracer_previous_ctx, stop_temporary_app,
      reset_after, attach_ctx, default_sampler, non_recording_ets_table,
      root_span_sampling_always_on, root_span_sampling_always_off,
@@ -545,6 +545,23 @@ child_spans(Config) ->
     [Span4] = assert_exported(Tid, SpanCtx4),
 
     ?assertEqual(EarlierTimestamp, Span4#span.start_time).
+
+task_spans_parent_on_caller(Config) ->
+    Tid = ?config(tid, Config),
+
+    ?with_span(<<"caller">>, #{},
+               fun(#span_ctx{trace_id=TraceId, span_id=CallerSpanId}) ->
+                       Caller = self(),
+                       Ref = make_ref(),
+                       proc_lib:spawn_link(fun() ->
+                                                   put('$callers', [Caller]),
+                                                   Caller ! {Ref, ?with_span(<<"task">>, #{}, fun(SpanCtx) -> SpanCtx end)}
+                                           end),
+                       TaskSpanCtx = receive {Ref, SpanCtx} -> SpanCtx after 5000 -> ct:fail(timeout) end,
+
+                       [TaskSpan] = assert_exported(Tid, TaskSpanCtx),
+                       ?assertMatch(#span{trace_id=TraceId, parent_span_id=CallerSpanId}, TaskSpan)
+               end).
 
 update_span_data(Config) ->
     Tid = ?config(tid, Config),

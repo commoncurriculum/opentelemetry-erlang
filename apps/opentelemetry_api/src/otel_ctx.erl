@@ -20,6 +20,10 @@
 %% Functions in this module include variants that explicitly take a `Ctx'
 %% argument and variants that implicitly use the <i>current context</i>, which is
 %% the context stored in the process dictionary.
+%%
+%% A process with no current context, such as a task started with Elixir's
+%% `Task', inherits the current context of the first local process in its
+%% `$callers' that has one, and attaches it.
 %% @end
 %%%-------------------------------------------------------------------------
 -module(otel_ctx).
@@ -74,7 +78,7 @@ new() ->
 %% @doc Sets a value in the current context under the given key.
 -spec set_value(term(), term()) -> ok.
 set_value(Key, Value) ->
-    erlang:put(?CURRENT_CTX, set_value(erlang:get(?CURRENT_CTX), Key, Value)),
+    erlang:put(?CURRENT_CTX, set_value(current(), Key, Value)),
     ok.
 
 %% @doc Sets a value in the given context under the given key.
@@ -89,13 +93,13 @@ set_value(_, Key, Value) ->
 %% @doc Gets a value from the current context under the given key.
 -spec get_value(term()) -> dynamic().
 get_value(Key) ->
-    get_value(erlang:get(?CURRENT_CTX), Key, undefined).
+    get_value(current(), Key, undefined).
 
 %% @doc Gets a value from the current context under the given key, or returns the default value
 %% if the key is not present in the current context.
 -spec get_value(term(), term()) -> dynamic().
 get_value(Key, Default) ->
-    get_value(erlang:get(?CURRENT_CTX), Key, Default).
+    get_value(current(), Key, Default).
 
 %% @doc Gets a value from the given context under the given key, or returns the default value
 %% if the key is not present in the given context or if `Ctx' is `undefined'.
@@ -123,7 +127,7 @@ clear(_Ctx) ->
 %% @doc Removes the value under the given key from the current context.
 -spec remove(term()) -> ok.
 remove(Key) ->
-    case erlang:get(?CURRENT_CTX) of
+    case current() of
         Map when is_map(Map) ->
             erlang:put(?CURRENT_CTX, maps:remove(Key, Map)),
             ok;
@@ -143,7 +147,7 @@ remove(_, _) ->
 %% @doc Returns the current context.
 -spec get_current() -> map().
 get_current() ->
-    case erlang:get(?CURRENT_CTX) of
+    case current() of
         Map when is_map(Map) ->
             Map;
         _ ->
@@ -202,6 +206,54 @@ text_map_injector_fun(TextMap, Key, ToText) ->
     TextMap ++ ToText(?MODULE:get_value(Key, undefined)).
 
 %%
+
+current() ->
+    case erlang:get(?CURRENT_CTX) of
+        undefined ->
+            inherit_callers_ctx();
+        Ctx ->
+            Ctx
+    end.
+
+inherit_callers_ctx() ->
+    case callers_ctx(erlang:get('$callers')) of
+        undefined ->
+            undefined;
+        Ctx ->
+            attach(Ctx),
+            Ctx
+    end.
+
+callers_ctx([Pid | Rest]) when is_pid(Pid), node(Pid) =:= node() ->
+    case process_ctx(Pid) of
+        Ctx when is_map(Ctx) ->
+            Ctx;
+        _ ->
+            callers_ctx(Rest)
+    end;
+callers_ctx([_ | Rest]) ->
+    callers_ctx(Rest);
+callers_ctx(_) ->
+    undefined.
+
+%% `{dictionary, Key}' arrived in OTP 26.2, which `?OTP_RELEASE' cannot tell apart from 26.0.
+-if(?OTP_RELEASE >= 27).
+process_ctx(Pid) ->
+    case erlang:process_info(Pid, {dictionary, ?CURRENT_CTX}) of
+        {{dictionary, ?CURRENT_CTX}, Ctx} ->
+            Ctx;
+        undefined ->
+            undefined
+    end.
+-else.
+process_ctx(Pid) ->
+    case erlang:process_info(Pid, dictionary) of
+        {dictionary, Dictionary} ->
+            proplists:get_value(?CURRENT_CTX, Dictionary);
+        undefined ->
+            undefined
+    end.
+-endif.
 
 update_logger_process_metadata(undefined) ->
     ok;

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+- A process with no current context, such as an Elixir `Task`, inherits and
+  attaches the current context of the first local process in its `$callers`
+  that has one, so spans it starts are children of the caller's span and its
+  logger metadata carries the caller's trace ids
+
 ## [opentelemetry_api/v1.5.1] - 2026-11-25
 
 ### Changed
