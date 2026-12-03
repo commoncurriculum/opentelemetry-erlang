@@ -152,20 +152,13 @@ callers_are_looked_up_once(_Config) ->
 
 task_detached_to_undefined_does_not_inherit_again(_Config) ->
     SpanCtx = caller_span(),
-    Self = self(),
 
-    {Task, Ref} = spawn_task(fun() ->
-                                     Inherited = ?current_span_ctx,
-                                     otel_ctx:detach(undefined),
-                                     Self ! {self(), ready},
-                                     receive go -> ok end,
-                                     {Inherited, otel_ctx:get_current(), logger:get_process_metadata()}
-                             end),
-    await_ready(Task),
-    otel_tracer:set_current_span(otel_tracer:from_remote_span(7, 8, 1)),
-    Task ! go,
-
-    ?assertEqual({SpanCtx, #{}, undefined}, await(Ref)).
+    ?assertEqual({#{}, undefined},
+                 run_task_after_caller_changes(fun() ->
+                                                       SpanCtx = ?current_span_ctx,
+                                                       otel_ctx:detach(undefined)
+                                               end,
+                                               fun ctx_and_logger_metadata/0)).
 
 task_cleared_does_not_inherit(_Config) ->
     _ = caller_span(),
@@ -181,14 +174,16 @@ task_attached_then_detached_does_not_inherit_later(_Config) ->
     ?assertEqual(caller_v1, run_task_after_caller_changes(fun() ->
                                                                   Token = otel_ctx:attach(#{own => 1}),
                                                                   otel_ctx:detach(Token)
-                                                          end)).
+                                                          end,
+                                                          fun key_value/0)).
 
 task_with_ctx_does_not_inherit_later(_Config) ->
     otel_ctx:set_value(key, caller_v1),
 
     ?assertEqual(caller_v1, run_task_after_caller_changes(fun() ->
                                                                   otel_ctx:with_ctx(#{own => 1}, fun() -> ok end)
-                                                          end)).
+                                                          end,
+                                                          fun key_value/0)).
 
 task_after_reverse_propagated_query_still_inherits(_Config) ->
     SpanCtx = caller_span(),
@@ -207,22 +202,13 @@ task_with_ctx_keeps_callers_ctx_from_its_start(_Config) ->
     SpanCtx = caller_span(),
     CallerCtx = otel_ctx:get_current(),
     OwnSpanCtx = otel_tracer:from_remote_span(5, 6, 1),
-    Self = self(),
 
-    {Task, Ref} = spawn_task(fun() ->
-                                     otel_ctx:with_ctx(otel_tracer:set_current_span(otel_ctx:new(), OwnSpanCtx),
-                                                       fun() -> ok end),
-                                     Self ! {self(), ready},
-                                     receive go -> ok end,
-                                     {otel_ctx:get_current(), logger:get_process_metadata()}
-                             end),
-    await_ready(Task),
-    otel_tracer:set_current_span(otel_tracer:from_remote_span(7, 8, 1)),
-    Task ! go,
-
-    {TaskCtx, Metadata} = await(Ref),
-    ?assertEqual(CallerCtx, TaskCtx),
-    ?assertEqual(otel_span:hex_span_ctx(SpanCtx), Metadata).
+    ?assertEqual({CallerCtx, otel_span:hex_span_ctx(SpanCtx)},
+                 run_task_after_caller_changes(fun() ->
+                                                       otel_ctx:with_ctx(otel_tracer:set_current_span(otel_ctx:new(), OwnSpanCtx),
+                                                                         fun() -> ok end)
+                                               end,
+                                               fun ctx_and_logger_metadata/0)).
 
 task_with_dead_direct_caller_inherits_nothing(_Config) ->
     _ = caller_span(),
@@ -300,21 +286,9 @@ removing_current_span_drops_logger_metadata(_Config) ->
     ?assertEqual({undefined, undefined}, {?current_span_ctx, logger:get_process_metadata()}).
 
 task_under_caller_that_looked_up_nothing_inherits_nothing(_Config) ->
-    Self = self(),
-
-    {Middle, Ref} = spawn_task(fun() ->
-                                       #{} = otel_ctx:get_current(),
-                                       Self ! {self(), ready},
-                                       receive go -> ok end,
-                                       run_task(fun() ->
-                                                        {otel_ctx:get_current(), logger:get_process_metadata()}
-                                                end)
-                               end),
-    await_ready(Middle),
-    _ = caller_span(),
-    Middle ! go,
-
-    ?assertEqual({#{}, undefined}, await(Ref)).
+    ?assertEqual({#{}, undefined},
+                 run_task_after_caller_changes(fun() -> #{} = otel_ctx:get_current() end,
+                                               fun() -> run_task(fun ctx_and_logger_metadata/0) end)).
 
 task_under_caller_that_cleared_inherits_nothing(_Config) ->
     _ = caller_span(),
@@ -344,18 +318,25 @@ task_under_caller_detached_to_undefined_inherits_nothing(_Config) ->
                                                              end)
                                             end)).
 
-run_task_after_caller_changes(Before) ->
+run_task_after_caller_changes(Before, After) ->
     Self = self(),
     {Task, Ref} = spawn_task(fun() ->
                                      Before(),
                                      Self ! {self(), ready},
                                      receive go -> ok end,
-                                     otel_ctx:get_value(key)
+                                     After()
                              end),
     await_ready(Task),
     otel_ctx:set_value(key, caller_v2),
+    otel_tracer:set_current_span(otel_tracer:from_remote_span(7, 8, 1)),
     Task ! go,
     await(Ref).
+
+key_value() ->
+    otel_ctx:get_value(key).
+
+ctx_and_logger_metadata() ->
+    {otel_ctx:get_current(), logger:get_process_metadata()}.
 
 await_ready(Task) ->
     receive

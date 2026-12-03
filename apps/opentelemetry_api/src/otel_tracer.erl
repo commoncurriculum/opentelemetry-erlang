@@ -129,20 +129,16 @@ current_span_ctx() ->
 current_span_ctx(Ctx) ->
     otel_ctx:get_value(Ctx, ?CURRENT_SPAN_CTX, undefined).
 
+-spec update_logger_process_metadata(otel_ctx:t()) -> ok.
 update_logger_process_metadata(Ctx) ->
-    case current_span_ctx(Ctx) of
-        SpanCtx = #span_ctx{} ->
-            logger:update_process_metadata(otel_span:hex_span_ctx(SpanCtx));
-        _ ->
-            case logger:get_process_metadata() of
-                #{otel_trace_id := _} = Metadata ->
-                    case maps:without(?LOGGER_SPAN_KEYS, Metadata) of
-                        Rest when map_size(Rest) =:= 0 ->
-                            logger:unset_process_metadata();
-                        Rest ->
-                            logger:set_process_metadata(Rest)
-                    end;
-                _ ->
-                    ok
-            end
+    Metadata = case logger:get_process_metadata() of
+                   undefined -> #{};
+                   Current -> Current
+               end,
+    case maps:merge(maps:without(?LOGGER_SPAN_KEYS, Metadata),
+                    otel_span:hex_span_ctx(current_span_ctx(Ctx))) of
+        New when map_size(New) =:= 0 ->
+            logger:unset_process_metadata();
+        New ->
+            logger:set_process_metadata(New)
     end.
