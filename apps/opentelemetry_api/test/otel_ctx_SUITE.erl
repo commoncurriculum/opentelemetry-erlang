@@ -1,0 +1,191 @@
+-module(otel_ctx_SUITE).
+
+-compile(export_all).
+
+-include_lib("stdlib/include/assert.hrl").
+-include_lib("common_test/include/ct.hrl").
+
+-include("opentelemetry.hrl").
+-include("otel_tracer.hrl").
+
+all() ->
+    [task_parents_on_caller_span,
+     concurrent_tasks_parent_on_caller_span,
+     task_sets_values_on_inherited_ctx,
+     nested_task_reaches_first_caller_with_ctx,
+     nested_task_stops_at_nearest_caller_with_ctx,
+     task_with_own_ctx_is_untouched,
+     no_callers_is_empty_ctx,
+     callers_without_ctx_is_empty_ctx,
+     callers_are_looked_up_once,
+     task_detached_to_undefined_does_not_inherit_again,
+     task_cleared_does_not_inherit].
+
+init_per_suite(Config) ->
+    application:load(opentelemetry_api),
+    opentelemetry:set_default_tracer({otel_tracer_noop, []}),
+    Config.
+
+end_per_suite(_Config) ->
+    ok.
+
+init_per_testcase(_, Config) ->
+    otel_ctx:clear(),
+    Config.
+
+end_per_testcase(_, _Config) ->
+    otel_ctx:clear(),
+    ok.
+
+task_parents_on_caller_span(_Config) ->
+    SpanCtx = caller_span(),
+    #{otel_trace_id := HexTraceId, otel_span_id := HexSpanId} = otel_span:hex_span_ctx(SpanCtx),
+
+    {CurrentSpanCtx, ChildSpanCtx, Metadata} =
+        run_task(fun() ->
+                         {?current_span_ctx, ?start_span(<<"child">>), logger:get_process_metadata()}
+                 end),
+
+    ?assertEqual(SpanCtx, CurrentSpanCtx),
+    ?assertEqual(SpanCtx#span_ctx.trace_id, ChildSpanCtx#span_ctx.trace_id),
+    ?assertEqual(SpanCtx#span_ctx.span_id, ChildSpanCtx#span_ctx.span_id),
+    ?assertMatch(#{otel_trace_id := HexTraceId, otel_span_id := HexSpanId}, Metadata).
+
+concurrent_tasks_parent_on_caller_span(_Config) ->
+    SpanCtx = caller_span(),
+
+    Refs = [async(fun() -> ?current_span_ctx end) || _ <- lists:seq(1, 5)],
+
+    ?assertEqual(lists:duplicate(5, SpanCtx), [await(Ref) || Ref <- Refs]).
+
+task_sets_values_on_inherited_ctx(_Config) ->
+    SpanCtx = caller_span(),
+    CallerCtx = otel_ctx:get_current(),
+
+    TaskCtx = run_task(fun() ->
+                               otel_ctx:set_value(task_key, task_value),
+                               otel_ctx:get_current()
+                       end),
+
+    ?assertEqual(CallerCtx#{task_key => task_value}, TaskCtx),
+    ?assertEqual(SpanCtx, otel_tracer:current_span_ctx(TaskCtx)),
+    ?assertEqual(CallerCtx, otel_ctx:get_current()).
+
+nested_task_reaches_first_caller_with_ctx(_Config) ->
+    SpanCtx = caller_span(),
+
+    ?assertEqual(SpanCtx, run_task(fun() ->
+                                           run_task(fun() -> ?current_span_ctx end)
+                                   end)).
+
+nested_task_stops_at_nearest_caller_with_ctx(_Config) ->
+    _ = caller_span(),
+    MiddleSpanCtx = otel_tracer:from_remote_span(3, 4, 1),
+
+    ?assertEqual(MiddleSpanCtx, run_task(fun() ->
+                                                 otel_ctx:attach(otel_tracer:set_current_span(otel_ctx:new(), MiddleSpanCtx)),
+                                                 run_task(fun() -> ?current_span_ctx end)
+                                         end)).
+
+task_with_own_ctx_is_untouched(_Config) ->
+    _ = caller_span(),
+    OwnCtx = otel_ctx:set_value(otel_ctx:new(), own_key, own_value),
+
+    ?assertEqual(OwnCtx, run_task(fun() ->
+                                          otel_ctx:attach(OwnCtx),
+                                          otel_ctx:get_current()
+                                  end)).
+
+no_callers_is_empty_ctx(_Config) ->
+    _ = caller_span(),
+    Self = self(),
+    Ref = make_ref(),
+
+    proc_lib:spawn_link(fun() ->
+                                Self ! {Ref, {otel_ctx:get_current(), ?current_span_ctx, logger:get_process_metadata()}}
+                        end),
+
+    ?assertEqual({#{}, undefined, undefined}, await(Ref)).
+
+callers_without_ctx_is_empty_ctx(_Config) ->
+    ?assertEqual({#{}, undefined, undefined},
+                 run_task(fun() ->
+                                  {otel_ctx:get_current(), ?current_span_ctx, logger:get_process_metadata()}
+                          end)).
+
+callers_are_looked_up_once(_Config) ->
+    Self = self(),
+    Task = proc_lib:spawn_link(fun() ->
+                                       put('$callers', [Self]),
+                                       receive go -> ok end,
+                                       lists:foreach(fun(_) ->
+                                                             #{} = otel_ctx:get_current(),
+                                                             undefined = otel_ctx:get_value(key),
+                                                             Token = otel_ctx:attach(#{key => value}),
+                                                             otel_ctx:detach(Token)
+                                                     end, lists:seq(1, 100)),
+                                       Self ! {self(), done}
+                               end),
+    erlang:trace_pattern({erlang, process_info, 2}, true, [local]),
+    erlang:trace(Task, true, [call]),
+    try
+        Task ! go,
+        receive {Task, done} -> ok after 5000 -> ct:fail(timeout) end,
+        ?assertEqual(1, length(process_info_calls(Task, Self)))
+    after
+        erlang:trace_pattern({erlang, process_info, 2}, false, [local])
+    end.
+
+task_detached_to_undefined_does_not_inherit_again(_Config) ->
+    SpanCtx = caller_span(),
+
+    ?assertEqual({SpanCtx, #{}}, run_task(fun() ->
+                                                  Inherited = ?current_span_ctx,
+                                                  otel_ctx:detach(undefined),
+                                                  {Inherited, otel_ctx:get_current()}
+                                          end)).
+
+task_cleared_does_not_inherit(_Config) ->
+    _ = caller_span(),
+
+    ?assertEqual(#{}, run_task(fun() ->
+                                       otel_ctx:clear(),
+                                       otel_ctx:get_current()
+                               end)).
+
+process_info_calls(Task, Caller) ->
+    receive
+        {trace, Task, call, {erlang, process_info, [Caller, _]}} ->
+            [Caller | process_info_calls(Task, Caller)]
+    after 100 ->
+            []
+    end.
+
+caller_span() ->
+    SpanCtx = otel_tracer:from_remote_span(1, 2, 1),
+    otel_tracer:set_current_span(SpanCtx),
+    SpanCtx.
+
+run_task(Fun) ->
+    await(async(Fun)).
+
+async(Fun) ->
+    Caller = self(),
+    Callers = case get('$callers') of
+                  undefined -> [];
+                  Pids -> Pids
+              end,
+    Ref = make_ref(),
+    proc_lib:spawn_link(fun() ->
+                                put('$callers', [Caller | Callers]),
+                                Caller ! {Ref, Fun()}
+                        end),
+    Ref.
+
+await(Ref) ->
+    receive
+        {Ref, Result} ->
+            Result
+    after 5000 ->
+            ct:fail(timeout)
+    end.

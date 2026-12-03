@@ -135,11 +135,12 @@ defmodule OtelTests do
                     )}
   end
 
-  test "create Span with Link to outer Span in Task" do
+  test "Span in Task is a child of the caller's current Span and keeps its Link" do
     parent_ctx = Ctx.new()
 
     # create the parent span
     parent = Tracer.start_span("parent")
+    span_ctx(span_id: parent_span_id) = parent
     # make a new context with it as the active span
     ctx = Tracer.set_current_span(parent_ctx, parent)
     # attach this context (put it in the process dictionary)
@@ -147,7 +148,6 @@ defmodule OtelTests do
 
     task =
       Task.async(fn ->
-        # new process has a new context so this span will have no parent
         parent_link = OpenTelemetry.link(parent)
         assert parent_link != :undefined
 
@@ -164,7 +164,7 @@ defmodule OtelTests do
     assert_receive {:span,
                     span(
                       name: "child",
-                      parent_span_id: :undefined,
+                      parent_span_id: ^parent_span_id,
                       links: ^links
                     )}
 
@@ -177,6 +177,22 @@ defmodule OtelTests do
                       name: "parent",
                       parent_span_id: :undefined
                     )}
+  end
+
+  test "Spans in Task.async_stream are children of the caller's current Span" do
+    parent_span_id =
+      Tracer.with_span "parent" do
+        1..3
+        |> Task.async_stream(fn i -> Tracer.with_span("child-#{i}", do: :ok) end)
+        |> Stream.run()
+
+        span_ctx(span_id: parent_span_id) = Tracer.current_span_ctx()
+        parent_span_id
+      end
+
+    for name <- ["child-1", "child-2", "child-3"] do
+      assert_receive {:span, span(name: ^name, parent_span_id: ^parent_span_id)}
+    end
   end
 
   test "use explicit Context for parent of started Span" do
