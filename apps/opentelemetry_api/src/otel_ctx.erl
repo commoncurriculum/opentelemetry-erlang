@@ -173,6 +173,8 @@ get_current() ->
 %%
 %% A process that has not used its context yet first inherits the one of its
 %% `$callers', so detaching the returned token restores the inherited context.
+%% For a fresh task this first attach costs one `process_info' lookup of its
+%% caller.
 -spec attach(t()) -> token().
 attach(Ctx) ->
     Token = current(),
@@ -224,21 +226,11 @@ text_map_injector_fun(TextMap, Key, ToText) ->
 
 %%
 
-put_current(undefined) ->
-    mark_callers_looked_up(),
-    update_logger_process_metadata(undefined),
-    erlang:put(?CURRENT_CTX, undefined);
 put_current(Ctx) ->
-    update_logger_process_metadata(Ctx),
-    erlang:put(?CURRENT_CTX, Ctx).
-
-mark_callers_looked_up() ->
-    case erlang:get(?CALLERS_LOOKED_UP) of
-        undefined ->
-            erlang:put(?CALLERS_LOOKED_UP, true);
-        true ->
-            true
-    end.
+    erlang:put(?CALLERS_LOOKED_UP, true),
+    Previous = erlang:put(?CURRENT_CTX, Ctx),
+    update_logger_process_metadata(Previous, Ctx),
+    Previous.
 
 current() ->
     case erlang:get(?CURRENT_CTX) of
@@ -251,36 +243,26 @@ current() ->
 inherit_callers_ctx() ->
     case {erlang:get('$callers'), erlang:get(?CALLERS_LOOKED_UP)} of
         {[_ | _] = Callers, undefined} ->
-            mark_callers_looked_up(),
-            attach_callers_ctx(callers_ctx(Callers));
+            Ctx = callers_ctx(Callers),
+            put_current(Ctx),
+            Ctx;
         _ ->
             undefined
     end.
 
-attach_callers_ctx(undefined) ->
-    undefined;
-attach_callers_ctx(Ctx) ->
-    put_current(Ctx),
-    Ctx.
-
-%% Past a caller that is dead or has already settled on no context, the next
-%% ancestor's current context belongs to whatever it is doing now, not to the
-%% work that started this process.
 callers_ctx([Pid | Rest]) when is_pid(Pid), node(Pid) =:= node() ->
     case process_ctx(Pid) of
         {ok, Ctx} ->
             Ctx;
-        none ->
+        continue ->
             callers_ctx(Rest);
-        looked_up ->
-            undefined;
-        dead ->
+        stop ->
             undefined
     end;
 callers_ctx(_) ->
     undefined.
 
--spec process_ctx(pid()) -> {ok, map()} | none | looked_up | dead.
+-spec process_ctx(pid()) -> {ok, map()} | continue | stop.
 %% `{dictionary, Key}' arrived in OTP 26.2, which `?OTP_RELEASE' cannot tell apart from 26.0.
 -if(?OTP_RELEASE >= 27).
 process_ctx(Pid) ->
@@ -288,7 +270,7 @@ process_ctx(Pid) ->
         [{{dictionary, ?CURRENT_CTX}, Ctx}, {{dictionary, ?CALLERS_LOOKED_UP}, LookedUp}] ->
             caller_ctx(Ctx, LookedUp);
         undefined ->
-            dead
+            stop
     end.
 -else.
 process_ctx(Pid) ->
@@ -297,16 +279,22 @@ process_ctx(Pid) ->
             caller_ctx(proplists:get_value(?CURRENT_CTX, Dictionary),
                        proplists:get_value(?CALLERS_LOOKED_UP, Dictionary));
         undefined ->
-            dead
+            stop
     end.
 -endif.
 
 caller_ctx(Ctx, _) when is_map(Ctx) ->
     {ok, Ctx};
 caller_ctx(_, true) ->
-    looked_up;
+    stop;
 caller_ctx(_, _) ->
-    none.
+    continue.
 
-update_logger_process_metadata(Ctx) ->
-    otel_tracer:update_logger_process_metadata(Ctx).
+update_logger_process_metadata(Previous, Ctx) ->
+    SpanCtx = otel_tracer:current_span_ctx(Ctx),
+    case otel_tracer:current_span_ctx(Previous) of
+        SpanCtx ->
+            ok;
+        _ ->
+            otel_tracer:update_logger_process_metadata(Ctx)
+    end.

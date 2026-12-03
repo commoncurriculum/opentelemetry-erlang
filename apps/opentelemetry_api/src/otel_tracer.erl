@@ -140,8 +140,8 @@ update_logger_process_metadata_from_span_ctx(_) ->
 remove_logger_span_metadata() ->
     case logger:get_process_metadata() of
         #{otel_trace_id := _} = Metadata ->
-            case maps:without([otel_trace_id, otel_span_id, otel_trace_flags], Metadata) of
-                Rest when Rest =:= #{} ->
+            case maps:without(otel_span:hex_span_ctx_keys(), Metadata) of
+                Rest when map_size(Rest) =:= 0 ->
                     logger:unset_process_metadata();
                 Rest ->
                     logger:set_process_metadata(Rest)

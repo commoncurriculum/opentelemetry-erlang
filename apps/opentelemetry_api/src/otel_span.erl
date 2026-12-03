@@ -21,6 +21,7 @@
 -export([trace_id/1,
          span_id/1,
          hex_span_ctx/1,
+         hex_span_ctx_keys/0,
          hex_trace_id/1,
          hex_span_id/1,
          tracestate/1,
@@ -124,6 +125,11 @@ hex_span_ctx(SpanCtx = #span_ctx{trace_flags=TraceFlags}) ->
       otel_trace_flags => TraceFlagsBin};
 hex_span_ctx(_) ->
     #{}.
+
+%% @doc Returns the keys of the map that `hex_span_ctx/1' returns for a span context.
+-spec hex_span_ctx_keys() -> [otel_trace_id | otel_span_id | otel_trace_flags].
+hex_span_ctx_keys() ->
+    [otel_trace_id, otel_span_id, otel_trace_flags].
 
 -spec hex_trace_id(opentelemetry:span_ctx()) -> opentelemetry:hex_trace_id().
 hex_trace_id(#span_ctx{hex_trace_id=HexTraceId}) ->

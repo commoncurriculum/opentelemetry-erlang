@@ -12,9 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   current context, such as an Elixir `Task`, inherits the current context of
   the nearest process in its `$callers` that has one, stopping at a caller
   that has exited, is not a local pid, or has already looked up, cleared or
-  detached its own context without ending up with one. A task whose direct
-  caller has exited before that first use starts a new trace; such code
-  should capture the context and attach it explicitly
+  detached its own context without ending up with one. That first operation,
+  also when it is `attach/1`, costs one `process_info` lookup of the caller.
+  A task whose direct caller has exited before that first use starts a new
+  trace; such code should capture the context and attach it explicitly
 
 ### Fixed
 - Logger metadata drops the `otel_*` trace ids when the current context
