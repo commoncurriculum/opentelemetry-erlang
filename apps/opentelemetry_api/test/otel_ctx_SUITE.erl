@@ -22,7 +22,9 @@ all() ->
      task_cleared_does_not_inherit,
      task_attached_then_detached_does_not_inherit_later,
      task_with_ctx_does_not_inherit_later,
-     task_detached_first_does_not_inherit_later].
+     task_detached_first_does_not_inherit_later,
+     task_after_reverse_propagated_query_still_inherits,
+     task_with_ctx_keeps_callers_ctx_from_its_start].
 
 init_per_suite(Config) ->
     application:load(opentelemetry_api),
@@ -122,10 +124,10 @@ callers_are_looked_up_once(_Config) ->
                                        put('$callers', [Self]),
                                        receive go -> ok end,
                                        lists:foreach(fun(_) ->
-                                                             #{} = otel_ctx:get_current(),
-                                                             undefined = otel_ctx:get_value(key),
                                                              Token = otel_ctx:attach(#{key => value}),
-                                                             otel_ctx:detach(Token)
+                                                             otel_ctx:detach(Token),
+                                                             #{} = otel_ctx:get_current(),
+                                                             undefined = otel_ctx:get_value(key)
                                                      end, lists:seq(1, 100)),
                                        Self ! {self(), done}
                                end),
@@ -159,7 +161,7 @@ task_cleared_does_not_inherit(_Config) ->
 task_attached_then_detached_does_not_inherit_later(_Config) ->
     otel_ctx:set_value(key, caller_v1),
 
-    ?assertEqual(undefined, run_task_after_caller_changes(fun() ->
+    ?assertEqual(caller_v1, run_task_after_caller_changes(fun() ->
                                                                   Token = otel_ctx:attach(#{own => 1}),
                                                                   otel_ctx:detach(Token)
                                                           end)).
@@ -167,7 +169,7 @@ task_attached_then_detached_does_not_inherit_later(_Config) ->
 task_with_ctx_does_not_inherit_later(_Config) ->
     otel_ctx:set_value(key, caller_v1),
 
-    ?assertEqual(undefined, run_task_after_caller_changes(fun() ->
+    ?assertEqual(caller_v1, run_task_after_caller_changes(fun() ->
                                                                   otel_ctx:with_ctx(#{own => 1}, fun() -> ok end)
                                                           end)).
 
@@ -178,15 +180,49 @@ task_detached_first_does_not_inherit_later(_Config) ->
                                                                   otel_ctx:detach(undefined)
                                                           end)).
 
+task_after_reverse_propagated_query_still_inherits(_Config) ->
+    SpanCtx = caller_span(),
+
+    ?assertEqual({SpanCtx, SpanCtx}, run_task(fun() ->
+                                                      [Caller | _] = get('$callers'),
+                                                      {{dictionary, _}, Parent} =
+                                                          erlang:process_info(Caller, {dictionary, '$__current_otel_ctx'}),
+                                                      Token = otel_ctx:attach(Parent),
+                                                      QueryParent = ?current_span_ctx,
+                                                      otel_ctx:detach(Token),
+                                                      {QueryParent, ?current_span_ctx}
+                                              end)).
+
+task_with_ctx_keeps_callers_ctx_from_its_start(_Config) ->
+    SpanCtx = caller_span(),
+    CallerCtx = otel_ctx:get_current(),
+    OwnSpanCtx = otel_tracer:from_remote_span(5, 6, 1),
+    Self = self(),
+
+    {Task, Ref} = spawn_task(fun() ->
+                                     otel_ctx:with_ctx(otel_tracer:set_current_span(otel_ctx:new(), OwnSpanCtx),
+                                                       fun() -> ok end),
+                                     Self ! {self(), ready},
+                                     receive go -> ok end,
+                                     {otel_ctx:get_current(), logger:get_process_metadata()}
+                             end),
+    receive {Task, ready} -> ok after 5000 -> ct:fail(timeout) end,
+    otel_tracer:set_current_span(otel_tracer:from_remote_span(7, 8, 1)),
+    Task ! go,
+
+    {TaskCtx, Metadata} = await(Ref),
+    ?assertEqual(CallerCtx, TaskCtx),
+    ?assertEqual(otel_span:hex_span_ctx(SpanCtx), Metadata).
+
 run_task_after_caller_changes(Before) ->
     Self = self(),
-    Ref = async(fun() ->
-                        Before(),
-                        Self ! {self(), ready},
-                        receive go -> ok end,
-                        otel_ctx:get_value(key)
-                end),
-    Task = receive {Pid, ready} -> Pid after 5000 -> ct:fail(timeout) end,
+    {Task, Ref} = spawn_task(fun() ->
+                                     Before(),
+                                     Self ! {self(), ready},
+                                     receive go -> ok end,
+                                     otel_ctx:get_value(key)
+                             end),
+    receive {Task, ready} -> ok after 5000 -> ct:fail(timeout) end,
     otel_ctx:set_value(key, caller_v2),
     Task ! go,
     await(Ref).
@@ -208,17 +244,21 @@ run_task(Fun) ->
     await(async(Fun)).
 
 async(Fun) ->
+    {_Task, Ref} = spawn_task(Fun),
+    Ref.
+
+spawn_task(Fun) ->
     Caller = self(),
     Callers = case get('$callers') of
                   undefined -> [];
                   Pids -> Pids
               end,
     Ref = make_ref(),
-    proc_lib:spawn_link(fun() ->
-                                put('$callers', [Caller | Callers]),
-                                Caller ! {Ref, Fun()}
-                        end),
-    Ref.
+    Task = proc_lib:spawn_link(fun() ->
+                                       put('$callers', [Caller | Callers]),
+                                       Caller ! {Ref, Fun()}
+                               end),
+    {Task, Ref}.
 
 await(Ref) ->
     receive

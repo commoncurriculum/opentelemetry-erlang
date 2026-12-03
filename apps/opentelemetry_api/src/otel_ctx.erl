@@ -22,9 +22,9 @@
 %% the context stored in the process dictionary.
 %%
 %% The first time a process with no current context, such as a task started
-%% with Elixir's `Task', reads the current context, it inherits the current
-%% context of the first local process in its `$callers' that has one, and
-%% attaches it. It never looks at its `$callers' again.
+%% with Elixir's `Task', reads or writes the current context, it inherits the
+%% current context of the first local process in its `$callers' that has one,
+%% and attaches it. It never looks at its `$callers' again.
 %% @end
 %%%-------------------------------------------------------------------------
 -module(otel_ctx).
@@ -121,7 +121,7 @@ get_value(_, _, Default) ->
 -spec clear() -> ok.
 clear() ->
     erlang:erase(?CURRENT_CTX),
-    erlang:put(?CALLERS_LOOKED_UP, true),
+    mark_callers_looked_up(),
     ok.
 
 %% @doc Removes all key-value pairs from the given context.
@@ -166,20 +166,21 @@ get_current() ->
 %% Essentially, this sets `Ctx' as the <i>current context</i>
 %% .
 %%
-%% The process does not inherit a context from its `$callers' afterwards,
-%% also after detaching back to no context.
+%% A process that has not used its context yet first inherits the one of its
+%% `$callers', so detaching the returned token restores the inherited context.
 -spec attach(t()) -> token().
 attach(Ctx) ->
-    update_logger_process_metadata(Ctx),
-    put_current(Ctx).
+    Token = current(),
+    put_current(Ctx),
+    Token.
 
 %% @doc Detaches the given context from the current process.
 %%
 %% The process does not inherit a context from its `$callers' afterwards.
 -spec detach(token()) -> t() | undefined.
 detach(Token) ->
+    mark_callers_looked_up(),
     %% at this time `Token' is a context
-    update_logger_process_metadata(Token),
     put_current(Token).
 
 %% @doc Attaches a context and runs a function, detaching the context at the end.
@@ -220,8 +221,11 @@ text_map_injector_fun(TextMap, Key, ToText) ->
 %%
 
 put_current(Ctx) ->
-    erlang:put(?CALLERS_LOOKED_UP, true),
+    update_logger_process_metadata(Ctx),
     erlang:put(?CURRENT_CTX, Ctx).
+
+mark_callers_looked_up() ->
+    erlang:put(?CALLERS_LOOKED_UP, true).
 
 current() ->
     case erlang:get(?CURRENT_CTX) of
@@ -234,7 +238,7 @@ current() ->
 inherit_callers_ctx() ->
     case {erlang:get('$callers'), erlang:get(?CALLERS_LOOKED_UP)} of
         {[_ | _] = Callers, undefined} ->
-            erlang:put(?CALLERS_LOOKED_UP, true),
+            mark_callers_looked_up(),
             attach_callers_ctx(callers_ctx(Callers));
         _ ->
             undefined
@@ -243,7 +247,7 @@ inherit_callers_ctx() ->
 attach_callers_ctx(undefined) ->
     undefined;
 attach_callers_ctx(Ctx) ->
-    attach(Ctx),
+    put_current(Ctx),
     Ctx.
 
 callers_ctx([Pid | Rest]) when is_pid(Pid), node(Pid) =:= node() ->
