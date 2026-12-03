@@ -16,7 +16,10 @@ all() ->
      nested_task_stops_at_nearest_caller_with_ctx,
      task_with_own_ctx_is_untouched,
      no_callers_is_empty_ctx,
-     callers_without_ctx_is_empty_ctx].
+     callers_without_ctx_is_empty_ctx,
+     callers_are_looked_up_once,
+     task_detached_to_undefined_does_not_inherit_again,
+     task_cleared_does_not_inherit].
 
 init_per_suite(Config) ->
     application:load(opentelemetry_api),
@@ -109,6 +112,54 @@ callers_without_ctx_is_empty_ctx(_Config) ->
                  run_task(fun() ->
                                   {otel_ctx:get_current(), ?current_span_ctx, logger:get_process_metadata()}
                           end)).
+
+callers_are_looked_up_once(_Config) ->
+    Self = self(),
+    Task = proc_lib:spawn_link(fun() ->
+                                       put('$callers', [Self]),
+                                       receive go -> ok end,
+                                       lists:foreach(fun(_) ->
+                                                             #{} = otel_ctx:get_current(),
+                                                             undefined = otel_ctx:get_value(key),
+                                                             Token = otel_ctx:attach(#{key => value}),
+                                                             otel_ctx:detach(Token)
+                                                     end, lists:seq(1, 100)),
+                                       Self ! {self(), done}
+                               end),
+    erlang:trace_pattern({erlang, process_info, 2}, true, [local]),
+    erlang:trace(Task, true, [call]),
+    try
+        Task ! go,
+        receive {Task, done} -> ok after 5000 -> ct:fail(timeout) end,
+        ?assertEqual(1, length(process_info_calls(Task, Self)))
+    after
+        erlang:trace_pattern({erlang, process_info, 2}, false, [local])
+    end.
+
+task_detached_to_undefined_does_not_inherit_again(_Config) ->
+    SpanCtx = caller_span(),
+
+    ?assertEqual({SpanCtx, #{}}, run_task(fun() ->
+                                                  Inherited = ?current_span_ctx,
+                                                  otel_ctx:detach(undefined),
+                                                  {Inherited, otel_ctx:get_current()}
+                                          end)).
+
+task_cleared_does_not_inherit(_Config) ->
+    _ = caller_span(),
+
+    ?assertEqual(#{}, run_task(fun() ->
+                                       otel_ctx:clear(),
+                                       otel_ctx:get_current()
+                               end)).
+
+process_info_calls(Task, Caller) ->
+    receive
+        {trace, Task, call, {erlang, process_info, [Caller, _]}} ->
+            [Caller | process_info_calls(Task, Caller)]
+    after 100 ->
+            []
+    end.
 
 caller_span() ->
     SpanCtx = otel_tracer:from_remote_span(1, 2, 1),

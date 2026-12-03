@@ -21,9 +21,10 @@
 %% argument and variants that implicitly use the <i>current context</i>, which is
 %% the context stored in the process dictionary.
 %%
-%% A process with no current context, such as a task started with Elixir's
-%% `Task', inherits the current context of the first local process in its
-%% `$callers' that has one, and attaches it.
+%% The first time a process with no current context, such as a task started
+%% with Elixir's `Task', reads the current context, it inherits the current
+%% context of the first local process in its `$callers' that has one, and
+%% attaches it. It never looks at its `$callers' again.
 %% @end
 %%%-------------------------------------------------------------------------
 -module(otel_ctx).
@@ -69,6 +70,9 @@
             ]).
 
 -define(CURRENT_CTX, '$__current_otel_ctx').
+%% process_info on another process is a signal round trip, so a process looks
+%% at its `$callers' once, even when none of them has a context.
+-define(CALLERS_LOOKED_UP, '$__otel_ctx_callers_looked_up').
 
 %% @doc Creates a new context.
 -spec new() -> t().
@@ -112,9 +116,12 @@ get_value(_, _, Default) ->
     Default.
 
 %% @doc Removes all key-value pairs from the current context.
+%%
+%% The process does not inherit a context from its `$callers' afterwards.
 -spec clear() -> ok.
 clear() ->
     erlang:erase(?CURRENT_CTX),
+    erlang:put(?CALLERS_LOOKED_UP, true),
     ok.
 
 %% @doc Removes all key-value pairs from the given context.
@@ -216,13 +223,19 @@ current() ->
     end.
 
 inherit_callers_ctx() ->
-    case callers_ctx(erlang:get('$callers')) of
-        undefined ->
-            undefined;
-        Ctx ->
-            attach(Ctx),
-            Ctx
+    case {erlang:get('$callers'), erlang:get(?CALLERS_LOOKED_UP)} of
+        {[_ | _] = Callers, undefined} ->
+            erlang:put(?CALLERS_LOOKED_UP, true),
+            attach_callers_ctx(callers_ctx(Callers));
+        _ ->
+            undefined
     end.
+
+attach_callers_ctx(undefined) ->
+    undefined;
+attach_callers_ctx(Ctx) ->
+    attach(Ctx),
+    Ctx.
 
 callers_ctx([Pid | Rest]) when is_pid(Pid), node(Pid) =:= node() ->
     case process_ctx(Pid) of

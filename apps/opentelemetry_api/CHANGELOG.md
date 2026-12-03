@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A process with no current context, such as an Elixir `Task`, inherits and
   attaches the current context of the first local process in its `$callers`
   that has one, so spans it starts are children of the caller's span and its
-  logger metadata carries the caller's trace ids
+  logger metadata carries the caller's trace ids. It looks once, the first
+  time it reads the current context, and never again, also after `clear/0`
+  or detaching back to no context
 
 ## [opentelemetry_api/v1.5.1] - 2026-11-25
 
