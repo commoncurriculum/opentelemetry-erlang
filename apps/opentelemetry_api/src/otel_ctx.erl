@@ -24,11 +24,13 @@
 %% The first time a process with no current context, such as a task started
 %% with Elixir's `Task', reads or writes the current context, it inherits the
 %% current context of the first process in its `$callers' that has one, and
-%% attaches it. It walks past callers that are alive without a context, but
-%% stops at a caller that has exited or is not a local pid and inherits
-%% nothing. It never looks at its `$callers' again. So a task whose direct
-%% caller has exited before the task first uses its context starts a new
-%% trace; such code should capture the context and attach it explicitly.
+%% attaches it. It walks past callers that are alive without a context and
+%% have never looked for one, but stops and inherits nothing at a caller that
+%% has exited, is not a local pid, or has already looked up its own `$callers'
+%% or cleared or detached its context to none. It never looks at its
+%% `$callers' again. So a task whose direct caller has exited before the task
+%% first uses its context starts a new trace; such code should capture the
+%% context and attach it explicitly.
 %% @end
 %%%-------------------------------------------------------------------------
 -module(otel_ctx).
@@ -86,12 +88,7 @@ new() ->
 %% @doc Sets a value in the current context under the given key.
 -spec set_value(term(), term()) -> ok.
 set_value(Key, Value) ->
-    case erlang:get(?CURRENT_CTX) of
-        undefined ->
-            put_current(set_value(inherit_callers_ctx(), Key, Value));
-        Ctx ->
-            erlang:put(?CURRENT_CTX, set_value(Ctx, Key, Value))
-    end,
+    put_current(set_value(current(), Key, Value)),
     ok.
 
 %% @doc Sets a value in the given context under the given key.
@@ -129,9 +126,7 @@ get_value(_, _, Default) ->
 %% The process does not inherit a context from its `$callers' afterwards.
 -spec clear() -> ok.
 clear() ->
-    mark_callers_looked_up(),
-    update_logger_process_metadata(undefined),
-    erlang:erase(?CURRENT_CTX),
+    put_current(undefined),
     ok.
 
 %% @doc Removes all key-value pairs from the given context.
@@ -146,7 +141,7 @@ clear(_Ctx) ->
 remove(Key) ->
     case current() of
         Map when is_map(Map) ->
-            erlang:put(?CURRENT_CTX, maps:remove(Key, Map)),
+            put_current(maps:remove(Key, Map)),
             ok;
         _ ->
             ok
@@ -180,7 +175,7 @@ get_current() ->
 %% `$callers', so detaching the returned token restores the inherited context.
 -spec attach(t()) -> token().
 attach(Ctx) ->
-    Token = stored_or_inherited(),
+    Token = current(),
     put_current(Ctx),
     Token.
 
@@ -245,16 +240,7 @@ mark_callers_looked_up() ->
             true
     end.
 
-%% A writer logs the context it stores, so only a read logs an inherited one.
 current() ->
-    case erlang:get(?CURRENT_CTX) of
-        undefined ->
-            log_inherited(inherit_callers_ctx());
-        Ctx ->
-            Ctx
-    end.
-
-stored_or_inherited() ->
     case erlang:get(?CURRENT_CTX) of
         undefined ->
             inherit_callers_ctx();
@@ -262,47 +248,45 @@ stored_or_inherited() ->
             Ctx
     end.
 
-log_inherited(undefined) ->
-    undefined;
-log_inherited(Ctx) ->
-    update_logger_process_metadata(Ctx),
-    Ctx.
-
 inherit_callers_ctx() ->
     case {erlang:get('$callers'), erlang:get(?CALLERS_LOOKED_UP)} of
         {[_ | _] = Callers, undefined} ->
             mark_callers_looked_up(),
-            store_inherited(callers_ctx(Callers));
+            attach_callers_ctx(callers_ctx(Callers));
         _ ->
             undefined
     end.
 
-store_inherited(undefined) ->
+attach_callers_ctx(undefined) ->
     undefined;
-store_inherited(Ctx) ->
-    erlang:put(?CURRENT_CTX, Ctx),
+attach_callers_ctx(Ctx) ->
+    put_current(Ctx),
     Ctx.
 
-%% Past a dead caller the next ancestor's current context belongs to whatever
-%% it is doing now, not to the work that started this process.
+%% Past a caller that is dead or has already settled on no context, the next
+%% ancestor's current context belongs to whatever it is doing now, not to the
+%% work that started this process.
 callers_ctx([Pid | Rest]) when is_pid(Pid), node(Pid) =:= node() ->
     case process_ctx(Pid) of
-        Ctx when is_map(Ctx) ->
+        {ok, Ctx} ->
             Ctx;
-        dead ->
+        none ->
+            callers_ctx(Rest);
+        looked_up ->
             undefined;
-        _ ->
-            callers_ctx(Rest)
+        dead ->
+            undefined
     end;
 callers_ctx(_) ->
     undefined.
 
+-spec process_ctx(pid()) -> {ok, map()} | none | looked_up | dead.
 %% `{dictionary, Key}' arrived in OTP 26.2, which `?OTP_RELEASE' cannot tell apart from 26.0.
 -if(?OTP_RELEASE >= 27).
 process_ctx(Pid) ->
-    case erlang:process_info(Pid, {dictionary, ?CURRENT_CTX}) of
-        {{dictionary, ?CURRENT_CTX}, Ctx} ->
-            Ctx;
+    case erlang:process_info(Pid, [{dictionary, ?CURRENT_CTX}, {dictionary, ?CALLERS_LOOKED_UP}]) of
+        [{{dictionary, ?CURRENT_CTX}, Ctx}, {{dictionary, ?CALLERS_LOOKED_UP}, LookedUp}] ->
+            caller_ctx(Ctx, LookedUp);
         undefined ->
             dead
     end.
@@ -310,11 +294,19 @@ process_ctx(Pid) ->
 process_ctx(Pid) ->
     case erlang:process_info(Pid, dictionary) of
         {dictionary, Dictionary} ->
-            proplists:get_value(?CURRENT_CTX, Dictionary);
+            caller_ctx(proplists:get_value(?CURRENT_CTX, Dictionary),
+                       proplists:get_value(?CALLERS_LOOKED_UP, Dictionary));
         undefined ->
             dead
     end.
 -endif.
+
+caller_ctx(Ctx, _) when is_map(Ctx) ->
+    {ok, Ctx};
+caller_ctx(_, true) ->
+    looked_up;
+caller_ctx(_, _) ->
+    none.
 
 update_logger_process_metadata(Ctx) ->
     otel_tracer:update_logger_process_metadata(Ctx).

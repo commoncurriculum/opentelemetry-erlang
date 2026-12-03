@@ -112,7 +112,6 @@ from_remote_span(TraceId, SpanId, Traceflags) ->
 
 -spec set_current_span(opentelemetry:span_ctx() | undefined) -> opentelemetry:span_ctx() | undefined.
 set_current_span(SpanCtx) ->
-    update_logger_process_metadata_from_span_ctx(SpanCtx),
     _ = otel_ctx:set_value(?CURRENT_SPAN_CTX, SpanCtx),
     SpanCtx.
 
@@ -133,18 +132,20 @@ update_logger_process_metadata(Ctx) ->
 
 %%
 
-update_logger_process_metadata_from_span_ctx(SpanCtx) ->
-    case otel_span:hex_span_ctx(SpanCtx) of
-        Metadata when map_size(Metadata) =:= 0 ->
-            remove_logger_span_metadata();
-        Metadata ->
-            logger:update_process_metadata(Metadata)
-    end.
+update_logger_process_metadata_from_span_ctx(SpanCtx = #span_ctx{}) ->
+    logger:update_process_metadata(otel_span:hex_span_ctx(SpanCtx));
+update_logger_process_metadata_from_span_ctx(_) ->
+    remove_logger_span_metadata().
 
 remove_logger_span_metadata() ->
     case logger:get_process_metadata() of
         #{otel_trace_id := _} = Metadata ->
-            logger:set_process_metadata(maps:without([otel_trace_id, otel_span_id, otel_trace_flags], Metadata));
+            case maps:without([otel_trace_id, otel_span_id, otel_trace_flags], Metadata) of
+                Rest when Rest =:= #{} ->
+                    logger:unset_process_metadata();
+                Rest ->
+                    logger:set_process_metadata(Rest)
+            end;
         _ ->
             ok
     end.

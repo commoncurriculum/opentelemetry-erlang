@@ -29,7 +29,10 @@ all() ->
      task_with_non_pid_caller_inherits_nothing,
      task_with_remote_pid_caller_inherits_nothing,
      task_attaching_empty_ctx_drops_callers_logger_metadata,
-     task_setting_own_span_first_logs_own_span].
+     task_setting_own_span_first_logs_own_span,
+     removing_current_span_drops_logger_metadata,
+     task_under_caller_that_looked_up_nothing_inherits_nothing,
+     task_under_caller_that_cleared_inherits_nothing].
 
 init_per_suite(Config) ->
     application:load(opentelemetry_api),
@@ -149,11 +152,11 @@ callers_are_looked_up_once(_Config) ->
 task_detached_to_undefined_does_not_inherit_again(_Config) ->
     SpanCtx = caller_span(),
 
-    ?assertEqual({SpanCtx, #{}, #{}}, run_task(fun() ->
-                                                       Inherited = ?current_span_ctx,
-                                                       otel_ctx:detach(undefined),
-                                                       {Inherited, otel_ctx:get_current(), logger:get_process_metadata()}
-                                               end)).
+    ?assertEqual({SpanCtx, #{}, undefined}, run_task(fun() ->
+                                                             Inherited = ?current_span_ctx,
+                                                             otel_ctx:detach(undefined),
+                                                             {Inherited, otel_ctx:get_current(), logger:get_process_metadata()}
+                                                     end)).
 
 task_cleared_does_not_inherit(_Config) ->
     _ = caller_span(),
@@ -285,6 +288,40 @@ task_setting_own_span_first_logs_own_span(_Config) ->
                                   otel_tracer:set_current_span(OwnSpanCtx),
                                   {?current_span_ctx, logger:get_process_metadata()}
                           end)).
+
+removing_current_span_drops_logger_metadata(_Config) ->
+    _ = caller_span(),
+
+    otel_ctx:remove({otel_tracer, span_ctx}),
+
+    ?assertEqual({undefined, undefined}, {?current_span_ctx, logger:get_process_metadata()}).
+
+task_under_caller_that_looked_up_nothing_inherits_nothing(_Config) ->
+    Self = self(),
+
+    {Middle, Ref} = spawn_task(fun() ->
+                                       #{} = otel_ctx:get_current(),
+                                       Self ! {self(), ready},
+                                       receive go -> ok end,
+                                       run_task(fun() ->
+                                                        {otel_ctx:get_current(), logger:get_process_metadata()}
+                                                end)
+                               end),
+    receive {Middle, ready} -> ok after 5000 -> ct:fail(timeout) end,
+    _ = caller_span(),
+    Middle ! go,
+
+    ?assertEqual({#{}, undefined}, await(Ref)).
+
+task_under_caller_that_cleared_inherits_nothing(_Config) ->
+    _ = caller_span(),
+
+    ?assertEqual({#{}, undefined}, run_task(fun() ->
+                                                    otel_ctx:clear(),
+                                                    run_task(fun() ->
+                                                                     {otel_ctx:get_current(), logger:get_process_metadata()}
+                                                             end)
+                                            end)).
 
 run_task_after_caller_changes(Before) ->
     Self = self(),
