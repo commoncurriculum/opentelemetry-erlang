@@ -23,8 +23,10 @@
 %%
 %% The first time a process with no current context, such as a task started
 %% with Elixir's `Task', reads or writes the current context, it inherits the
-%% current context of the first local process in its `$callers' that has one,
-%% and attaches it. It never looks at its `$callers' again.
+%% current context of the first process in its `$callers' that has one, and
+%% attaches it. It walks past callers that are alive without a context, but
+%% stops at a caller that has exited or is not a local pid and inherits
+%% nothing. It never looks at its `$callers' again.
 %% @end
 %%%-------------------------------------------------------------------------
 -module(otel_ctx).
@@ -250,15 +252,17 @@ attach_callers_ctx(Ctx) ->
     put_current(Ctx),
     Ctx.
 
+%% Past a dead caller the next ancestor's current context belongs to whatever
+%% it is doing now, not to the work that started this process.
 callers_ctx([Pid | Rest]) when is_pid(Pid), node(Pid) =:= node() ->
     case process_ctx(Pid) of
         Ctx when is_map(Ctx) ->
             Ctx;
+        dead ->
+            undefined;
         _ ->
             callers_ctx(Rest)
     end;
-callers_ctx([_ | Rest]) ->
-    callers_ctx(Rest);
 callers_ctx(_) ->
     undefined.
 
@@ -269,7 +273,7 @@ process_ctx(Pid) ->
         {{dictionary, ?CURRENT_CTX}, Ctx} ->
             Ctx;
         undefined ->
-            undefined
+            dead
     end.
 -else.
 process_ctx(Pid) ->
@@ -277,7 +281,7 @@ process_ctx(Pid) ->
         {dictionary, Dictionary} ->
             proplists:get_value(?CURRENT_CTX, Dictionary);
         undefined ->
-            undefined
+            dead
     end.
 -endif.
 

@@ -15,7 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time it reads or writes the current context, and never again, also after
   `clear/0` or detaching back to no context. When that first operation is
   `attach/1`, as in `with_ctx/2` in a fresh `Task`, the returned token is the
-  inherited context, so detaching restores it
+  inherited context, so detaching restores it. It walks past callers that
+  are alive without a context, but stops at a caller that has exited or is
+  not a local pid and inherits nothing, so a task whose direct caller is gone
+  never takes a long-lived ancestor's context from an unrelated later request
 
 ## [opentelemetry_api/v1.5.1] - 2026-11-25
 

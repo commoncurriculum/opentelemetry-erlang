@@ -24,7 +24,9 @@ all() ->
      task_with_ctx_does_not_inherit_later,
      task_detached_first_does_not_inherit_later,
      task_after_reverse_propagated_query_still_inherits,
-     task_with_ctx_keeps_callers_ctx_from_its_start].
+     task_with_ctx_keeps_callers_ctx_from_its_start,
+     task_with_dead_direct_caller_inherits_nothing,
+     task_with_non_local_pid_caller_inherits_nothing].
 
 init_per_suite(Config) ->
     application:load(opentelemetry_api),
@@ -213,6 +215,39 @@ task_with_ctx_keeps_callers_ctx_from_its_start(_Config) ->
     {TaskCtx, Metadata} = await(Ref),
     ?assertEqual(CallerCtx, TaskCtx),
     ?assertEqual(otel_span:hex_span_ctx(SpanCtx), Metadata).
+
+task_with_dead_direct_caller_inherits_nothing(_Config) ->
+    _ = caller_span(),
+    Self = self(),
+
+    {Middle, MiddleRef} = spawn_task(fun() ->
+                                             {Grandchild, _} =
+                                                 spawn_task(fun() ->
+                                                                    receive go -> ok end,
+                                                                    Self ! {self(), {otel_ctx:get_current(),
+                                                                                     logger:get_process_metadata()}}
+                                                            end),
+                                             Grandchild
+                                     end),
+    MonitorRef = monitor(process, Middle),
+    Grandchild = await(MiddleRef),
+    receive {'DOWN', MonitorRef, process, Middle, _} -> ok after 5000 -> ct:fail(timeout) end,
+    Grandchild ! go,
+
+    ?assertEqual({#{}, undefined},
+                 receive {Grandchild, Result} -> Result after 5000 -> ct:fail(timeout) end).
+
+task_with_non_local_pid_caller_inherits_nothing(_Config) ->
+    _ = caller_span(),
+    Self = self(),
+    Ref = make_ref(),
+
+    proc_lib:spawn_link(fun() ->
+                                put('$callers', [registered_name, Self]),
+                                Self ! {Ref, otel_ctx:get_current()}
+                        end),
+
+    ?assertEqual(#{}, await(Ref)).
 
 run_task_after_caller_changes(Before) ->
     Self = self(),
