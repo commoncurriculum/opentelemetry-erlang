@@ -24,10 +24,9 @@
 %% The first time a process with no current context, such as a task started
 %% with Elixir's `Task', reads or writes the current context, it inherits the
 %% current context of the first process in its `$callers' that has one, and
-%% attaches it. It walks past callers that are alive without a context and
-%% have never looked for one, but stops and inherits nothing at a caller that
-%% has exited, is not a local pid, or has already looked up its own `$callers'
-%% or cleared or detached its context to none. It never looks at its
+%% attaches it. It walks past callers that are alive and have never used their
+%% context, but stops and inherits nothing at a caller that has exited, is not
+%% a local pid, or has used its context and holds none. It never looks at its
 %% `$callers' again. So a task whose direct caller has exited before the task
 %% first uses its context starts a new trace; such code should capture the
 %% context and attach it explicitly.
@@ -76,9 +75,8 @@
             ]).
 
 -define(CURRENT_CTX, '$__current_otel_ctx').
-%% process_info on another process is a signal round trip, so a process looks
-%% at its `$callers' once, even when none of them has a context.
--define(CALLERS_LOOKED_UP, '$__otel_ctx_callers_looked_up').
+%% Set by every write; with no context it stops a descendant's `$callers' walk.
+-define(CTX_USED, '$__otel_ctx_used').
 
 %% @doc Creates a new context.
 -spec new() -> t().
@@ -227,9 +225,9 @@ text_map_injector_fun(TextMap, Key, ToText) ->
 %%
 
 put_current(Ctx) ->
-    erlang:put(?CALLERS_LOOKED_UP, true),
     Previous = erlang:put(?CURRENT_CTX, Ctx),
-    update_logger_process_metadata(Previous, Ctx),
+    erlang:put(?CTX_USED, true),
+    otel_tracer:update_logger_process_metadata(Ctx),
     Previous.
 
 current() ->
@@ -241,7 +239,7 @@ current() ->
     end.
 
 inherit_callers_ctx() ->
-    case {erlang:get('$callers'), erlang:get(?CALLERS_LOOKED_UP)} of
+    case {erlang:get('$callers'), erlang:get(?CTX_USED)} of
         {[_ | _] = Callers, undefined} ->
             Ctx = callers_ctx(Callers),
             put_current(Ctx),
@@ -266,9 +264,9 @@ callers_ctx(_) ->
 %% `{dictionary, Key}' arrived in OTP 26.2, which `?OTP_RELEASE' cannot tell apart from 26.0.
 -if(?OTP_RELEASE >= 27).
 process_ctx(Pid) ->
-    case erlang:process_info(Pid, [{dictionary, ?CURRENT_CTX}, {dictionary, ?CALLERS_LOOKED_UP}]) of
-        [{{dictionary, ?CURRENT_CTX}, Ctx}, {{dictionary, ?CALLERS_LOOKED_UP}, LookedUp}] ->
-            caller_ctx(Ctx, LookedUp);
+    case erlang:process_info(Pid, [{dictionary, ?CURRENT_CTX}, {dictionary, ?CTX_USED}]) of
+        [{{dictionary, ?CURRENT_CTX}, Ctx}, {{dictionary, ?CTX_USED}, Used}] ->
+            caller_ctx(Ctx, Used);
         undefined ->
             stop
     end.
@@ -277,7 +275,7 @@ process_ctx(Pid) ->
     case erlang:process_info(Pid, dictionary) of
         {dictionary, Dictionary} ->
             caller_ctx(proplists:get_value(?CURRENT_CTX, Dictionary),
-                       proplists:get_value(?CALLERS_LOOKED_UP, Dictionary));
+                       proplists:get_value(?CTX_USED, Dictionary));
         undefined ->
             stop
     end.
@@ -289,12 +287,3 @@ caller_ctx(_, true) ->
     stop;
 caller_ctx(_, _) ->
     continue.
-
-update_logger_process_metadata(Previous, Ctx) ->
-    SpanCtx = otel_tracer:current_span_ctx(Ctx),
-    case otel_tracer:current_span_ctx(Previous) of
-        SpanCtx ->
-            ok;
-        _ ->
-            otel_tracer:update_logger_process_metadata(Ctx)
-    end.

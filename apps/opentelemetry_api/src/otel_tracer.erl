@@ -33,6 +33,8 @@
 
 -define(CURRENT_SPAN_CTX, {?MODULE, span_ctx}).
 
+-define(LOGGER_SPAN_KEYS, [otel_trace_id, otel_span_id, otel_trace_flags]).
+
 -define(is_recording(SpanCtx), SpanCtx =/= undefined andalso SpanCtx#span_ctx.is_recording =:= true).
 
 -type traced_fun(T) :: fun((opentelemetry:span_ctx()) -> T).
@@ -128,24 +130,19 @@ current_span_ctx(Ctx) ->
     otel_ctx:get_value(Ctx, ?CURRENT_SPAN_CTX, undefined).
 
 update_logger_process_metadata(Ctx) ->
-    update_logger_process_metadata_from_span_ctx(current_span_ctx(Ctx)).
-
-%%
-
-update_logger_process_metadata_from_span_ctx(SpanCtx = #span_ctx{}) ->
-    logger:update_process_metadata(otel_span:hex_span_ctx(SpanCtx));
-update_logger_process_metadata_from_span_ctx(_) ->
-    remove_logger_span_metadata().
-
-remove_logger_span_metadata() ->
-    case logger:get_process_metadata() of
-        #{otel_trace_id := _} = Metadata ->
-            case maps:without(otel_span:hex_span_ctx_keys(), Metadata) of
-                Rest when map_size(Rest) =:= 0 ->
-                    logger:unset_process_metadata();
-                Rest ->
-                    logger:set_process_metadata(Rest)
-            end;
+    case current_span_ctx(Ctx) of
+        SpanCtx = #span_ctx{} ->
+            logger:update_process_metadata(otel_span:hex_span_ctx(SpanCtx));
         _ ->
-            ok
+            case logger:get_process_metadata() of
+                #{otel_trace_id := _} = Metadata ->
+                    case maps:without(?LOGGER_SPAN_KEYS, Metadata) of
+                        Rest when map_size(Rest) =:= 0 ->
+                            logger:unset_process_metadata();
+                        Rest ->
+                            logger:set_process_metadata(Rest)
+                    end;
+                _ ->
+                    ok
+            end
     end.
