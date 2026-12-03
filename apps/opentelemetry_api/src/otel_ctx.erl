@@ -50,6 +50,7 @@
          detach/1,
          with_ctx/2,
          get_current/0,
+         get_current/1,
 
          text_map_extractor/2,
          text_map_injector/2,
@@ -163,6 +164,27 @@ get_current() ->
             #{}
     end.
 
+%% @doc Returns the current context of `Pid'.
+%%
+%% For `self()' this is {@link get_current/0}. For another local process it is
+%% that process's context or, if it has not used one yet, the context it would
+%% inherit from its `$callers', without writing anything into it. An exited or
+%% remote process has an empty context.
+-spec get_current(pid()) -> map().
+get_current(Pid) when Pid =:= self() ->
+    get_current();
+get_current(Pid) when is_pid(Pid), node(Pid) =:= node() ->
+    case process_values(Pid, [?CURRENT_CTX, '$callers']) of
+        [undefined, Callers] ->
+            callers_ctx(Callers);
+        [Ctx, _] when is_map(Ctx) ->
+            Ctx;
+        _ ->
+            new()
+    end;
+get_current(_) ->
+    new().
+
 %% @doc Attaches the given context to the current process.
 %%
 %% Essentially, this sets `Ctx' as the <i>current context</i>
@@ -250,22 +272,30 @@ callers_ctx(_) ->
     new().
 
 %% A dead caller reads as an empty context, so it stops the walk.
--spec process_ctx(pid()) -> term().
-%% `{dictionary, Key}' arrived in OTP 26.2, which `?OTP_RELEASE' cannot tell apart from 26.0.
--if(?OTP_RELEASE >= 27).
 process_ctx(Pid) ->
-    case erlang:process_info(Pid, {dictionary, ?CURRENT_CTX}) of
-        {{dictionary, ?CURRENT_CTX}, Ctx} ->
+    case process_values(Pid, [?CURRENT_CTX]) of
+        [Ctx] ->
             Ctx;
         undefined ->
             new()
     end.
+
+-spec process_values(pid(), [term()]) -> [term()] | undefined.
+%% `{dictionary, Key}' arrived in OTP 26.2, which `?OTP_RELEASE' cannot tell apart from 26.0.
+-if(?OTP_RELEASE >= 27).
+process_values(Pid, Keys) ->
+    case erlang:process_info(Pid, [{dictionary, Key} || Key <- Keys]) of
+        undefined ->
+            undefined;
+        Items ->
+            [Value || {_, Value} <- Items]
+    end.
 -else.
-process_ctx(Pid) ->
+process_values(Pid, Keys) ->
     case erlang:process_info(Pid, dictionary) of
         {dictionary, Dictionary} ->
-            proplists:get_value(?CURRENT_CTX, Dictionary);
+            [proplists:get_value(Key, Dictionary) || Key <- Keys];
         undefined ->
-            new()
+            undefined
     end.
 -endif.

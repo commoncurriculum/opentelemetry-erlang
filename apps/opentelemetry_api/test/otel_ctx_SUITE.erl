@@ -33,7 +33,13 @@ all() ->
      task_under_caller_that_looked_up_nothing_inherits_nothing,
      task_under_caller_that_cleared_inherits_nothing,
      task_under_caller_detached_to_undefined_inherits_nothing,
-     reattaching_same_ctx_restores_wiped_logger_metadata].
+     reattaching_same_ctx_restores_wiped_logger_metadata,
+     ctx_of_self_is_current_ctx,
+     ctx_of_process_is_its_own,
+     ctx_of_fresh_task_is_inherited_without_writing,
+     ctx_of_fresh_task_skips_callers_that_never_used_one,
+     ctx_of_fresh_process_without_callers_is_empty,
+     ctx_of_exited_remote_or_non_pid_is_empty].
 
 init_per_suite(Config) ->
     application:load(opentelemetry_api),
@@ -345,6 +351,83 @@ await_ready(Task) ->
     after 5000 ->
             ct:fail(timeout)
     end.
+
+ctx_of_self_is_current_ctx(_Config) ->
+    _ = caller_span(),
+
+    ?assertEqual(otel_ctx:get_current(), otel_ctx:get_current(self())).
+
+ctx_of_process_is_its_own(_Config) ->
+    _ = caller_span(),
+    OwnSpanCtx = otel_tracer:from_remote_span(5, 6, 1),
+    Self = self(),
+    {Task, Ref} = spawn_task(fun() ->
+                                     otel_tracer:set_current_span(OwnSpanCtx),
+                                     Self ! {self(), span_set},
+                                     wait_for_stop()
+                             end),
+    receive {Task, span_set} -> ok after 5000 -> ct:fail(timeout) end,
+
+    ?assertEqual(OwnSpanCtx, otel_tracer:current_span_ctx(otel_ctx:get_current(Task))),
+    stop(Task, Ref).
+
+ctx_of_fresh_task_is_inherited_without_writing(_Config) ->
+    _ = caller_span(),
+    CallerCtx = otel_ctx:get_current(),
+    {Task, Ref} = fresh_task(),
+
+    ?assertEqual(CallerCtx, otel_ctx:get_current(Task)),
+    ?assertEqual({{dictionary, '$__current_otel_ctx'}, undefined},
+                 erlang:process_info(Task, {dictionary, '$__current_otel_ctx'})),
+    stop(Task, Ref).
+
+ctx_of_fresh_task_skips_callers_that_never_used_one(_Config) ->
+    _ = caller_span(),
+    CallerCtx = otel_ctx:get_current(),
+    Self = self(),
+    {Middle, MiddleRef} = spawn_task(fun() ->
+                                             {Task, Ref} = fresh_task(),
+                                             Self ! {middle, Task},
+                                             wait_for_stop(),
+                                             stop(Task, Ref)
+                                     end),
+    Task = receive {middle, T} -> T after 5000 -> ct:fail(timeout) end,
+
+    ?assertEqual(CallerCtx, otel_ctx:get_current(Task)),
+    stop(Middle, MiddleRef).
+
+ctx_of_fresh_process_without_callers_is_empty(_Config) ->
+    _ = caller_span(),
+    Pid = spawn_link(fun wait_for_stop/0),
+
+    ?assertEqual(#{}, otel_ctx:get_current(Pid)),
+    Pid ! stop.
+
+ctx_of_exited_remote_or_non_pid_is_empty(_Config) ->
+    _ = caller_span(),
+    {Exited, MonitorRef} = spawn_monitor(fun() -> otel_tracer:set_current_span(otel_tracer:from_remote_span(5, 6, 1)) end),
+    receive {'DOWN', MonitorRef, process, Exited, _} -> ok after 5000 -> ct:fail(timeout) end,
+    Node = atom_to_binary('remote@nohost'),
+    RemotePid = binary_to_term(<<131, 88, 119, (byte_size(Node)), Node/binary, 1:32, 0:32, 1:32>>),
+
+    ?assertEqual(#{}, otel_ctx:get_current(Exited)),
+    ?assertEqual(#{}, otel_ctx:get_current(RemotePid)),
+    ?assertEqual(#{}, otel_ctx:get_current(registered_name)).
+
+fresh_task() ->
+    Self = self(),
+    {Task, Ref} = spawn_task(fun() ->
+                                     Self ! {self(), ready},
+                                     wait_for_stop()
+                             end),
+    receive {Task, ready} -> {Task, Ref} after 5000 -> ct:fail(timeout) end.
+
+wait_for_stop() ->
+    receive stop -> ok end.
+
+stop(Task, Ref) ->
+    Task ! stop,
+    await(Ref).
 
 process_info_calls(Task, Caller) ->
     receive

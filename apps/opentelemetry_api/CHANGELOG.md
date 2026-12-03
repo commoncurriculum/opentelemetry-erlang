@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operation is `attach/1`. A task whose direct caller has exited before that
   first use starts a new trace; such code should capture the context and
   attach it explicitly
+- `otel_ctx:get_current/1` (`OpenTelemetry.Ctx.get_current/1`) returns
+  another process's current context: its own, or if it has not used one yet,
+  the one it would inherit from its `$callers` by the rule above, read
+  without writing into that process. An exited or remote process, or a
+  non-pid, gives an empty context; it never raises
+
+### Changed
+- The version is `1.5.1-cc.1`, so a requirement on this fork's API is not
+  met by a hex release
 
 ### Fixed
 - Logger metadata drops the `otel_*` trace ids when the current context
