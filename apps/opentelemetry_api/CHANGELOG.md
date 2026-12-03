@@ -8,12 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Added
-- A process with no current context, such as an Elixir `Task`, inherits and
-  attaches the current context of the first local process in its `$callers`
-  that has one, so spans it starts are children of the caller's span and its
-  logger metadata carries the caller's trace ids. It looks once, the first
-  time it reads the current context, and never again, also after `clear/0`
-  or detaching back to no context
+- At its first read or write of the current context, a process such as an
+  Elixir `Task` takes the current context of the first process in its
+  `$callers` that has used its own, which is empty if that caller holds
+  none, walking past callers that never have; a caller that has exited or
+  is not a local pid ends the walk with an empty context. This costs one
+  `process_info` per caller walked, once per process, also when the first
+  operation is `attach/1`. A task whose direct caller has exited before that
+  first use starts a new trace; such code should capture the context and
+  attach it explicitly
+
+### Fixed
+- Logger metadata drops the `otel_*` trace ids when the current context
+  changes to one without a span, instead of keeping the previous span's ids
 
 ## [opentelemetry_api/v1.5.1] - 2026-11-25
 
