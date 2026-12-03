@@ -26,7 +26,9 @@
 %% current context of the first process in its `$callers' that has one, and
 %% attaches it. It walks past callers that are alive without a context, but
 %% stops at a caller that has exited or is not a local pid and inherits
-%% nothing. It never looks at its `$callers' again.
+%% nothing. It never looks at its `$callers' again. So a task whose direct
+%% caller has exited before the task first uses its context starts a new
+%% trace; such code should capture the context and attach it explicitly.
 %% @end
 %%%-------------------------------------------------------------------------
 -module(otel_ctx).
@@ -84,7 +86,12 @@ new() ->
 %% @doc Sets a value in the current context under the given key.
 -spec set_value(term(), term()) -> ok.
 set_value(Key, Value) ->
-    erlang:put(?CURRENT_CTX, set_value(current(), Key, Value)),
+    case erlang:get(?CURRENT_CTX) of
+        undefined ->
+            put_current(set_value(inherit_callers_ctx(), Key, Value));
+        Ctx ->
+            erlang:put(?CURRENT_CTX, set_value(Ctx, Key, Value))
+    end,
     ok.
 
 %% @doc Sets a value in the given context under the given key.
@@ -122,8 +129,9 @@ get_value(_, _, Default) ->
 %% The process does not inherit a context from its `$callers' afterwards.
 -spec clear() -> ok.
 clear() ->
-    erlang:erase(?CURRENT_CTX),
     mark_callers_looked_up(),
+    update_logger_process_metadata(undefined),
+    erlang:erase(?CURRENT_CTX),
     ok.
 
 %% @doc Removes all key-value pairs from the given context.
@@ -172,7 +180,7 @@ get_current() ->
 %% `$callers', so detaching the returned token restores the inherited context.
 -spec attach(t()) -> token().
 attach(Ctx) ->
-    Token = current(),
+    Token = stored_or_inherited(),
     put_current(Ctx),
     Token.
 
@@ -181,7 +189,6 @@ attach(Ctx) ->
 %% The process does not inherit a context from its `$callers' afterwards.
 -spec detach(token()) -> t() | undefined.
 detach(Token) ->
-    mark_callers_looked_up(),
     %% at this time `Token' is a context
     put_current(Token).
 
@@ -222,14 +229,32 @@ text_map_injector_fun(TextMap, Key, ToText) ->
 
 %%
 
+put_current(undefined) ->
+    mark_callers_looked_up(),
+    update_logger_process_metadata(undefined),
+    erlang:put(?CURRENT_CTX, undefined);
 put_current(Ctx) ->
     update_logger_process_metadata(Ctx),
     erlang:put(?CURRENT_CTX, Ctx).
 
 mark_callers_looked_up() ->
-    erlang:put(?CALLERS_LOOKED_UP, true).
+    case erlang:get(?CALLERS_LOOKED_UP) of
+        undefined ->
+            erlang:put(?CALLERS_LOOKED_UP, true);
+        true ->
+            true
+    end.
 
+%% A writer logs the context it stores, so only a read logs an inherited one.
 current() ->
+    case erlang:get(?CURRENT_CTX) of
+        undefined ->
+            log_inherited(inherit_callers_ctx());
+        Ctx ->
+            Ctx
+    end.
+
+stored_or_inherited() ->
     case erlang:get(?CURRENT_CTX) of
         undefined ->
             inherit_callers_ctx();
@@ -237,19 +262,25 @@ current() ->
             Ctx
     end.
 
+log_inherited(undefined) ->
+    undefined;
+log_inherited(Ctx) ->
+    update_logger_process_metadata(Ctx),
+    Ctx.
+
 inherit_callers_ctx() ->
     case {erlang:get('$callers'), erlang:get(?CALLERS_LOOKED_UP)} of
         {[_ | _] = Callers, undefined} ->
             mark_callers_looked_up(),
-            attach_callers_ctx(callers_ctx(Callers));
+            store_inherited(callers_ctx(Callers));
         _ ->
             undefined
     end.
 
-attach_callers_ctx(undefined) ->
+store_inherited(undefined) ->
     undefined;
-attach_callers_ctx(Ctx) ->
-    put_current(Ctx),
+store_inherited(Ctx) ->
+    erlang:put(?CURRENT_CTX, Ctx),
     Ctx.
 
 %% Past a dead caller the next ancestor's current context belongs to whatever
@@ -285,7 +316,5 @@ process_ctx(Pid) ->
     end.
 -endif.
 
-update_logger_process_metadata(undefined) ->
-    ok;
 update_logger_process_metadata(Ctx) ->
     otel_tracer:update_logger_process_metadata(Ctx).

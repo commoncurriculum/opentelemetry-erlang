@@ -26,7 +26,10 @@ all() ->
      task_after_reverse_propagated_query_still_inherits,
      task_with_ctx_keeps_callers_ctx_from_its_start,
      task_with_dead_direct_caller_inherits_nothing,
-     task_with_non_local_pid_caller_inherits_nothing].
+     task_with_non_pid_caller_inherits_nothing,
+     task_with_remote_pid_caller_inherits_nothing,
+     task_attaching_empty_ctx_drops_callers_logger_metadata,
+     task_setting_own_span_first_logs_own_span].
 
 init_per_suite(Config) ->
     application:load(opentelemetry_api),
@@ -146,11 +149,11 @@ callers_are_looked_up_once(_Config) ->
 task_detached_to_undefined_does_not_inherit_again(_Config) ->
     SpanCtx = caller_span(),
 
-    ?assertEqual({SpanCtx, #{}}, run_task(fun() ->
-                                                  Inherited = ?current_span_ctx,
-                                                  otel_ctx:detach(undefined),
-                                                  {Inherited, otel_ctx:get_current()}
-                                          end)).
+    ?assertEqual({SpanCtx, #{}, #{}}, run_task(fun() ->
+                                                       Inherited = ?current_span_ctx,
+                                                       otel_ctx:detach(undefined),
+                                                       {Inherited, otel_ctx:get_current(), logger:get_process_metadata()}
+                                               end)).
 
 task_cleared_does_not_inherit(_Config) ->
     _ = caller_span(),
@@ -237,7 +240,7 @@ task_with_dead_direct_caller_inherits_nothing(_Config) ->
     ?assertEqual({#{}, undefined},
                  receive {Grandchild, Result} -> Result after 5000 -> ct:fail(timeout) end).
 
-task_with_non_local_pid_caller_inherits_nothing(_Config) ->
+task_with_non_pid_caller_inherits_nothing(_Config) ->
     _ = caller_span(),
     Self = self(),
     Ref = make_ref(),
@@ -248,6 +251,40 @@ task_with_non_local_pid_caller_inherits_nothing(_Config) ->
                         end),
 
     ?assertEqual(#{}, await(Ref)).
+
+task_with_remote_pid_caller_inherits_nothing(_Config) ->
+    _ = caller_span(),
+    Self = self(),
+    Ref = make_ref(),
+    Node = atom_to_binary('remote@nohost'),
+    RemotePid = binary_to_term(<<131, 88, 119, (byte_size(Node)), Node/binary, 1:32, 0:32, 1:32>>),
+
+    proc_lib:spawn_link(fun() ->
+                                put('$callers', [RemotePid, Self]),
+                                Self ! {Ref, otel_ctx:get_current()}
+                        end),
+
+    ?assertEqual('remote@nohost', node(RemotePid)),
+    ?assertEqual(#{}, await(Ref)).
+
+task_attaching_empty_ctx_drops_callers_logger_metadata(_Config) ->
+    _ = caller_span(),
+
+    ?assertEqual({undefined, undefined},
+                 run_task(fun() ->
+                                  otel_ctx:attach(otel_ctx:new()),
+                                  {?current_span_ctx, logger:get_process_metadata()}
+                          end)).
+
+task_setting_own_span_first_logs_own_span(_Config) ->
+    _ = caller_span(),
+    OwnSpanCtx = otel_tracer:from_remote_span(5, 6, 1),
+
+    ?assertEqual({OwnSpanCtx, otel_span:hex_span_ctx(OwnSpanCtx)},
+                 run_task(fun() ->
+                                  otel_tracer:set_current_span(OwnSpanCtx),
+                                  {?current_span_ctx, logger:get_process_metadata()}
+                          end)).
 
 run_task_after_caller_changes(Before) ->
     Self = self(),
