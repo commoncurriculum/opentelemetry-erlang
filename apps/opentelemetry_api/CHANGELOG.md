@@ -24,8 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   non-pid, gives an empty context; it never raises
 
 ### Changed
-- The version is `1.5.1-cc.1`, so a requirement on this fork's API is not
-  met by a hex release
+- The version is `1.5.2-cc.1`, so a requirement on this fork's API is not
+  met by a hex release, and it sorts above upstream 1.5.1
+- Requires Erlang/OTP 27 or later
 
 ### Fixed
 - Logger metadata drops the `otel_*` trace ids when the current context

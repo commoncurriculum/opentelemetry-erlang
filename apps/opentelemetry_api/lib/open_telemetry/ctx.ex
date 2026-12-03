@@ -17,5 +17,6 @@ defmodule OpenTelemetry.Ctx do
   defdelegate clear(), to: :otel_ctx
   defdelegate remove(key), to: :otel_ctx
   defdelegate get_current(), to: :otel_ctx
+  @spec get_current(term()) :: map()
   defdelegate get_current(pid), to: :otel_ctx
 end
