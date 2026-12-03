@@ -50,6 +50,7 @@
          detach/1,
          with_ctx/2,
          get_current/0,
+         get_current/1,
 
          text_map_extractor/2,
          text_map_injector/2,
@@ -156,12 +157,27 @@ remove(_, _) ->
 %% @doc Returns the current context.
 -spec get_current() -> map().
 get_current() ->
-    case current() of
-        Map when is_map(Map) ->
-            Map;
-        _ ->
-            #{}
-    end.
+    as_map(current()).
+
+%% @doc Returns the current context of `Pid'.
+%%
+%% For `self()' this is {@link get_current/0}. For another local process it is
+%% that process's context or, if it has not used one yet, the context it would
+%% inherit from its `$callers', without writing anything into it. An exited or
+%% remote process, or anything that is not a pid, has an empty context: this
+%% never raises.
+-spec get_current(term()) -> map().
+get_current(Pid) when Pid =:= self() ->
+    get_current();
+get_current(Pid) when is_pid(Pid), node(Pid) =:= node() ->
+    case process_values(Pid, [?CURRENT_CTX, '$callers']) of
+        [Own, Callers] ->
+            as_map(own_or_inherited(Own, Callers));
+        undefined ->
+            new()
+    end;
+get_current(_) ->
+    new().
 
 %% @doc Attaches the given context to the current process.
 %%
@@ -228,20 +244,25 @@ put_current(Ctx) ->
     Previous.
 
 current() ->
-    case erlang:get(?CURRENT_CTX) of
-        undefined ->
-            Ctx = callers_ctx(erlang:get('$callers')),
-            put_current(Ctx),
-            Ctx;
-        Ctx ->
-            Ctx
+    Own = erlang:get(?CURRENT_CTX),
+    case own_or_inherited(Own, erlang:get('$callers')) of
+        Own ->
+            Own;
+        Inherited ->
+            put_current(Inherited),
+            Inherited
     end.
 
+own_or_inherited(undefined, Callers) ->
+    callers_ctx(Callers);
+own_or_inherited(Ctx, _Callers) ->
+    Ctx.
+
 callers_ctx([Pid | Rest]) when is_pid(Pid), node(Pid) =:= node() ->
-    case process_ctx(Pid) of
-        undefined ->
+    case process_values(Pid, [?CURRENT_CTX]) of
+        [undefined] ->
             callers_ctx(Rest);
-        Ctx when is_map(Ctx) ->
+        [Ctx] when is_map(Ctx) ->
             Ctx;
         _ ->
             new()
@@ -249,23 +270,16 @@ callers_ctx([Pid | Rest]) when is_pid(Pid), node(Pid) =:= node() ->
 callers_ctx(_) ->
     new().
 
-%% A dead caller reads as an empty context, so it stops the walk.
--spec process_ctx(pid()) -> term().
-%% `{dictionary, Key}' arrived in OTP 26.2, which `?OTP_RELEASE' cannot tell apart from 26.0.
--if(?OTP_RELEASE >= 27).
-process_ctx(Pid) ->
-    case erlang:process_info(Pid, {dictionary, ?CURRENT_CTX}) of
-        {{dictionary, ?CURRENT_CTX}, Ctx} ->
-            Ctx;
+as_map(Ctx) when is_map(Ctx) ->
+    Ctx;
+as_map(_) ->
+    new().
+
+-spec process_values(pid(), [term()]) -> [term()] | undefined.
+process_values(Pid, Keys) ->
+    case erlang:process_info(Pid, [{dictionary, Key} || Key <- Keys]) of
         undefined ->
-            new()
+            undefined;
+        Items ->
+            [Value || {_, Value} <- Items]
     end.
--else.
-process_ctx(Pid) ->
-    case erlang:process_info(Pid, dictionary) of
-        {dictionary, Dictionary} ->
-            proplists:get_value(?CURRENT_CTX, Dictionary);
-        undefined ->
-            new()
-    end.
--endif.

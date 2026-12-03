@@ -33,7 +33,17 @@ all() ->
      task_under_caller_that_looked_up_nothing_inherits_nothing,
      task_under_caller_that_cleared_inherits_nothing,
      task_under_caller_detached_to_undefined_inherits_nothing,
-     reattaching_same_ctx_restores_wiped_logger_metadata].
+     reattaching_same_ctx_restores_wiped_logger_metadata,
+     ctx_of_self_is_current_ctx,
+     ctx_of_process_is_its_own,
+     ctx_of_fresh_task_is_inherited_without_writing,
+     ctx_of_fresh_task_skips_callers_that_never_used_one,
+     ctx_of_fresh_task_with_exited_direct_caller_is_empty,
+     ctx_of_process_that_cleared_is_empty_not_inherited,
+     ctx_of_fresh_process_without_callers_is_empty,
+     ctx_of_exited_process_is_empty,
+     ctx_of_remote_pid_is_empty,
+     ctx_of_non_pid_is_empty].
 
 init_per_suite(Config) ->
     application:load(opentelemetry_api),
@@ -225,7 +235,7 @@ task_with_dead_direct_caller_inherits_nothing(_Config) ->
                                      end),
     MonitorRef = monitor(process, Middle),
     Grandchild = await(MiddleRef),
-    receive {'DOWN', MonitorRef, process, Middle, _} -> ok after 5000 -> ct:fail(timeout) end,
+    await_down(MonitorRef, Middle),
     Grandchild ! go,
 
     ?assertEqual({#{}, undefined},
@@ -247,8 +257,7 @@ task_with_remote_pid_caller_inherits_nothing(_Config) ->
     _ = caller_span(),
     Self = self(),
     Ref = make_ref(),
-    Node = atom_to_binary('remote@nohost'),
-    RemotePid = binary_to_term(<<131, 88, 119, (byte_size(Node)), Node/binary, 1:32, 0:32, 1:32>>),
+    RemotePid = remote_pid(),
 
     proc_lib:spawn_link(fun() ->
                                 put('$callers', [RemotePid, Self]),
@@ -319,6 +328,12 @@ task_under_caller_detached_to_undefined_inherits_nothing(_Config) ->
                                             end)).
 
 run_task_after_caller_changes(Before, After) ->
+    {Task, Ref} = ready_task(Before, After),
+    otel_ctx:set_value(key, caller_v2),
+    otel_tracer:set_current_span(otel_tracer:from_remote_span(7, 8, 1)),
+    finish(Task, Ref).
+
+ready_task(Before, After) ->
     Self = self(),
     {Task, Ref} = spawn_task(fun() ->
                                      Before(),
@@ -327,10 +342,14 @@ run_task_after_caller_changes(Before, After) ->
                                      After()
                              end),
     await_ready(Task),
-    otel_ctx:set_value(key, caller_v2),
-    otel_tracer:set_current_span(otel_tracer:from_remote_span(7, 8, 1)),
+    {Task, Ref}.
+
+finish(Task, Ref) ->
     Task ! go,
     await(Ref).
+
+noop() ->
+    ok.
 
 key_value() ->
     otel_ctx:get_value(key).
@@ -345,6 +364,103 @@ await_ready(Task) ->
     after 5000 ->
             ct:fail(timeout)
     end.
+
+ctx_of_self_is_current_ctx(_Config) ->
+    _ = caller_span(),
+
+    ?assertEqual(otel_ctx:get_current(), otel_ctx:get_current(self())).
+
+ctx_of_process_is_its_own(_Config) ->
+    _ = caller_span(),
+    OwnSpanCtx = otel_tracer:from_remote_span(5, 6, 1),
+    {Task, Ref} = ready_task(fun() -> otel_tracer:set_current_span(OwnSpanCtx) end, fun noop/0),
+
+    ?assertEqual(OwnSpanCtx, otel_tracer:current_span_ctx(otel_ctx:get_current(Task))),
+    finish(Task, Ref).
+
+ctx_of_fresh_task_is_inherited_without_writing(_Config) ->
+    _ = caller_span(),
+    CallerCtx = otel_ctx:get_current(),
+    {Task, Ref} = ready_task(fun noop/0, fun noop/0),
+
+    ?assertEqual(CallerCtx, otel_ctx:get_current(Task)),
+    ?assertEqual({{dictionary, '$__current_otel_ctx'}, undefined},
+                 erlang:process_info(Task, {dictionary, '$__current_otel_ctx'})),
+    finish(Task, Ref).
+
+ctx_of_fresh_task_skips_callers_that_never_used_one(_Config) ->
+    _ = caller_span(),
+    CallerCtx = otel_ctx:get_current(),
+
+    ?assertEqual({CallerCtx, undefined},
+                 run_task(fun() ->
+                                  {Task, Ref} = ready_task(fun noop/0, fun noop/0),
+                                  TaskCtx = otel_ctx:get_current(Task),
+                                  finish(Task, Ref),
+                                  {TaskCtx, get('$__current_otel_ctx')}
+                          end)).
+
+ctx_of_fresh_task_with_exited_direct_caller_is_empty(_Config) ->
+    _ = caller_span(),
+    {Middle, MiddleRef} = spawn_task(fun() ->
+                                             {Task, _Ref} = ready_task(fun noop/0, fun noop/0),
+                                             Task
+                                     end),
+    MonitorRef = monitor(process, Middle),
+    Task = await(MiddleRef),
+    await_down(MonitorRef, Middle),
+
+    ?assertEqual(#{}, otel_ctx:get_current(Task)),
+    Task ! go.
+
+ctx_of_process_that_cleared_is_empty_not_inherited(_Config) ->
+    _ = caller_span(),
+    {Task, Ref} = ready_task(fun() ->
+                                     _ = otel_ctx:get_current(),
+                                     otel_ctx:clear()
+                             end,
+                             fun noop/0),
+
+    ?assertEqual(#{}, otel_ctx:get_current(Task)),
+    finish(Task, Ref).
+
+ctx_of_fresh_process_without_callers_is_empty(_Config) ->
+    _ = caller_span(),
+    Pid = spawn_link(fun() -> receive go -> ok end end),
+
+    ?assertEqual(#{}, otel_ctx:get_current(Pid)),
+    Pid ! go.
+
+ctx_of_exited_process_is_empty(_Config) ->
+    _ = caller_span(),
+    {Task, Ref} = spawn_task(fun() -> otel_tracer:set_current_span(otel_tracer:from_remote_span(5, 6, 1)) end),
+    MonitorRef = monitor(process, Task),
+    _ = await(Ref),
+    await_down(MonitorRef, Task),
+
+    ?assertEqual(#{}, otel_ctx:get_current(Task)).
+
+ctx_of_remote_pid_is_empty(_Config) ->
+    _ = caller_span(),
+
+    ?assertEqual(#{}, otel_ctx:get_current(remote_pid())).
+
+ctx_of_non_pid_is_empty(_Config) ->
+    _ = caller_span(),
+
+    ?assertEqual(#{}, otel_ctx:get_current(registered_name)).
+
+await_down(MonitorRef, Pid) ->
+    receive
+        {'DOWN', MonitorRef, process, Pid, _} ->
+            ok
+    after 5000 ->
+            ct:fail(timeout)
+    end.
+
+remote_pid() ->
+    Node = atom_to_binary('remote@nohost'),
+    binary_to_term(<<131, 88, 119, (byte_size(Node)), Node/binary, 1:32, 0:32, 1:32>>).
 
 process_info_calls(Task, Caller) ->
     receive
