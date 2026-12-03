@@ -165,17 +165,22 @@ get_current() ->
 %%
 %% Essentially, this sets `Ctx' as the <i>current context</i>
 %% .
+%%
+%% The process does not inherit a context from its `$callers' afterwards,
+%% also after detaching back to no context.
 -spec attach(t()) -> token().
 attach(Ctx) ->
     update_logger_process_metadata(Ctx),
-    erlang:put(?CURRENT_CTX, Ctx).
+    put_current(Ctx).
 
 %% @doc Detaches the given context from the current process.
+%%
+%% The process does not inherit a context from its `$callers' afterwards.
 -spec detach(token()) -> t() | undefined.
 detach(Token) ->
     %% at this time `Token' is a context
     update_logger_process_metadata(Token),
-    erlang:put(?CURRENT_CTX, Token).
+    put_current(Token).
 
 %% @doc Attaches a context and runs a function, detaching the context at the end.
 %%
@@ -213,6 +218,10 @@ text_map_injector_fun(TextMap, Key, ToText) ->
     TextMap ++ ToText(?MODULE:get_value(Key, undefined)).
 
 %%
+
+put_current(Ctx) ->
+    erlang:put(?CALLERS_LOOKED_UP, true),
+    erlang:put(?CURRENT_CTX, Ctx).
 
 current() ->
     case erlang:get(?CURRENT_CTX) of

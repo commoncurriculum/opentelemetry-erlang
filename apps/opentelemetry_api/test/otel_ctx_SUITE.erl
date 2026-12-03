@@ -19,7 +19,10 @@ all() ->
      callers_without_ctx_is_empty_ctx,
      callers_are_looked_up_once,
      task_detached_to_undefined_does_not_inherit_again,
-     task_cleared_does_not_inherit].
+     task_cleared_does_not_inherit,
+     task_attached_then_detached_does_not_inherit_later,
+     task_with_ctx_does_not_inherit_later,
+     task_detached_first_does_not_inherit_later].
 
 init_per_suite(Config) ->
     application:load(opentelemetry_api),
@@ -152,6 +155,41 @@ task_cleared_does_not_inherit(_Config) ->
                                        otel_ctx:clear(),
                                        otel_ctx:get_current()
                                end)).
+
+task_attached_then_detached_does_not_inherit_later(_Config) ->
+    otel_ctx:set_value(key, caller_v1),
+
+    ?assertEqual(undefined, run_task_after_caller_changes(fun() ->
+                                                                  Token = otel_ctx:attach(#{own => 1}),
+                                                                  otel_ctx:detach(Token)
+                                                          end)).
+
+task_with_ctx_does_not_inherit_later(_Config) ->
+    otel_ctx:set_value(key, caller_v1),
+
+    ?assertEqual(undefined, run_task_after_caller_changes(fun() ->
+                                                                  otel_ctx:with_ctx(#{own => 1}, fun() -> ok end)
+                                                          end)).
+
+task_detached_first_does_not_inherit_later(_Config) ->
+    otel_ctx:set_value(key, caller_v1),
+
+    ?assertEqual(undefined, run_task_after_caller_changes(fun() ->
+                                                                  otel_ctx:detach(undefined)
+                                                          end)).
+
+run_task_after_caller_changes(Before) ->
+    Self = self(),
+    Ref = async(fun() ->
+                        Before(),
+                        Self ! {self(), ready},
+                        receive go -> ok end,
+                        otel_ctx:get_value(key)
+                end),
+    Task = receive {Pid, ready} -> Pid after 5000 -> ct:fail(timeout) end,
+    otel_ctx:set_value(key, caller_v2),
+    Task ! go,
+    await(Ref).
 
 process_info_calls(Task, Caller) ->
     receive

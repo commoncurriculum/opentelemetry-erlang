@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that has one, so spans it starts are children of the caller's span and its
   logger metadata carries the caller's trace ids. It looks once, the first
   time it reads the current context, and never again, also after `clear/0`
-  or detaching back to no context
+  or detaching back to no context. A process that attaches or detaches a
+  context before it ever reads one, such as `with_ctx/2` in a fresh `Task`,
+  never looks
 
 ## [opentelemetry_api/v1.5.1] - 2026-11-25
 
